@@ -2,10 +2,18 @@
 import sqlite3
 import json
 import hashlib
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 from config import Config
 from logging_config import logger
+
+
+def _is_duplicate_column_error(error: Exception) -> bool:
+    """True if the SQLite error is the benign 'duplicate column name' case."""
+    return "duplicate column name" in str(error).lower()
 
 
 class Database:
@@ -22,19 +30,50 @@ class Database:
             self.db_file = raw_path
         self._init_database()
 
+    # Schema/migrations are idempotent but not free: remember which files were
+    # already initialized in this process (Database() was previously
+    # re-instantiated on every call, re-running all migrations each time).
+    _initialized_files: set = set()
+    _init_lock = threading.Lock()
+
+    def _already_initialized(self) -> bool:
+        return self.db_file in Database._initialized_files and Path(self.db_file).exists()
+
+    @contextmanager
     def _get_connection(self):
-        """Get a thread-safe connection to the SQLite database with WAL mode configured."""
+        """
+        Thread-safe SQLite connection with WAL mode configured.
+
+        Context manager that commits on success, rolls back on error,
+        and ALWAYS closes the connection (unlike `with sqlite3.connect(...)`,
+        which only manages the transaction and leaks the connection).
+        """
         conn = sqlite3.connect(self.db_file)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=10000")
-        except sqlite3.Error as e:
-            logger.warning(f"Failed to configure database PRAGMAs: {e}")
-        return conn
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
 
     def _init_database(self):
         """Create database schema if it doesn't exist."""
+        if self._already_initialized():
+            return
+        with Database._init_lock:
+            if self._already_initialized():
+                return
+            self._init_database_schema()
+            Database._initialized_files.add(self.db_file)
+
+    def _init_database_schema(self):
+        """Run the actual schema creation/migration statements."""
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -79,56 +118,49 @@ class Database:
                 try:
                     cursor.execute("ALTER TABLE articles ADD COLUMN tags_json TEXT")
                     logger.info("Migration: Added tags_json column to articles table")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
 
                 # Migration: Add analysis_retry_count column if it doesn't exist
                 try:
                     cursor.execute("ALTER TABLE articles ADD COLUMN analysis_retry_count INTEGER DEFAULT 0")
                     logger.info("Migration: Added analysis_retry_count column to articles table")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
 
                 # Migration: Add last_analysis_attempt column if it doesn't exist
                 try:
                     cursor.execute("ALTER TABLE articles ADD COLUMN last_analysis_attempt TIMESTAMP")
                     logger.info("Migration: Added last_analysis_attempt column to articles table")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
                 
                 # Migration: Add rapid_alert_sent column to topics table
                 try:
                     cursor.execute("ALTER TABLE topics ADD COLUMN rapid_alert_sent BOOLEAN DEFAULT 0")
                     logger.info("Migration: Added rapid_alert_sent column to topics table")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
 
                 # Migration: Add embedding column if it doesn't exist (for existing databases)
                 try:
                     cursor.execute("ALTER TABLE topics ADD COLUMN embedding BLOB")
                     logger.info("Migration: Added embedding column to topics table")
-                except sqlite3.OperationalError:
-                    # Column already exists
-                    pass
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
 
                 # Migration: Add latest_article_date column for proper topic timeline ordering
                 try:
                     cursor.execute("ALTER TABLE topics ADD COLUMN latest_article_date TEXT")
                     logger.info("Migration: Added latest_article_date column to topics table")
-                    # Backfill: compute from linked articles
-                    cursor.execute("""
-                        UPDATE topics
-                        SET latest_article_date = (
-                            SELECT MAX(a.date)
-                            FROM articles a
-                            JOIN article_topics at ON a.id = at.article_id
-                            WHERE at.topic_id = topics.id
-                        )
-                        WHERE latest_article_date IS NULL
-                    """)
-                    logger.info("Migration: Backfilled latest_article_date from linked articles")
-                except sqlite3.OperationalError:
-                    pass  # Column already exists
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
 
                 # Article-Topic mapping table
                 cursor.execute("""
@@ -142,6 +174,24 @@ class Database:
                     )
                 """)
                 cursor.execute("CREATE INDEX IF NOT EXISTS idx_article_topic ON article_topics(topic_id)")
+
+                # Backfill latest_article_date AFTER article_topics exists (was previously
+                # inside the ALTER migration, where "no such table" silently skipped it)
+                try:
+                    cursor.execute("""
+                        UPDATE topics
+                        SET latest_article_date = (
+                            SELECT MAX(a.date)
+                            FROM articles a
+                            JOIN article_topics at ON a.id = at.article_id
+                            WHERE at.topic_id = topics.id
+                        )
+                        WHERE latest_article_date IS NULL
+                    """)
+                    if cursor.rowcount > 0:
+                        logger.info(f"Migration: Backfilled latest_article_date for {cursor.rowcount} topic(s)")
+                except sqlite3.OperationalError as e:
+                    logger.error(f"Migration backfill failed: {e}")
 
                 # Suggested tags table (AI-detected emerging tags)
                 cursor.execute("""
@@ -366,14 +416,20 @@ class Database:
         """
         import json
         try:
+            if not keywords:
+                return 0
             with self._get_connection() as conn:
                 cursor = conn.cursor()
 
-                # Build OR query for all keywords against title and content
+                # Build OR query for all keywords against title and content.
+                # Escape LIKE wildcards (% and _) so a keyword containing them
+                # cannot match every row (e.g. AI-suggested tags with a '%').
+                escaped = [kw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                           for kw in keywords]
                 conditions = []
                 params = []
-                for kw in keywords:
-                    conditions.append("title LIKE ? OR content LIKE ?")
+                for kw in escaped:
+                    conditions.append("title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\'")
                     params.extend([f"%{kw}%", f"%{kw}%"])
 
                 where_clause = " OR ".join(conditions)
@@ -436,35 +492,36 @@ class Database:
             with self._get_connection() as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
-                
-                # Select articles that need analysis AND are eligible for retry based on backoff
-                cursor.execute(f"""
-                    SELECT * FROM articles
-                    WHERE (analysis IS NULL OR analysis = '' OR analysis LIKE '[Pending%')
-                      AND analysis_retry_count < ?
-                      AND (
-                            last_analysis_attempt IS NULL 
-                            OR 
-                            STRFTIME('%s', 'now') - STRFTIME('%s', last_analysis_attempt) 
-                            > (analysis_retry_count * analysis_retry_count + 1) * ?
-                          )
-                    ORDER BY created_at DESC
-                    LIMIT ?
+
+                # Atomic claim: take the write lock first, then select + mark the
+                # rows in a single statement. Prevents two concurrent callers
+                # (scheduler loop and manual endpoint) from claiming the same
+                # articles and paying for duplicate AI analyses.
+                cursor.execute("BEGIN IMMEDIATE")
+                cursor.execute("""
+                    UPDATE articles
+                    SET analysis_retry_count = analysis_retry_count + 1,
+                        last_analysis_attempt = CURRENT_TIMESTAMP
+                    WHERE id IN (
+                        SELECT id FROM articles
+                        WHERE (analysis IS NULL OR analysis = '' OR analysis LIKE '[Pending%')
+                          AND analysis_retry_count < ?
+                          AND (
+                                last_analysis_attempt IS NULL
+                                OR
+                                STRFTIME('%s', 'now') - STRFTIME('%s', last_analysis_attempt)
+                                > (analysis_retry_count * analysis_retry_count + 1) * ?
+                              )
+                        ORDER BY created_at DESC
+                        LIMIT ?
+                    )
+                    RETURNING *
                 """, (MAX_ANALYSIS_RETRIES, ANALYSIS_RETRY_BACKOFF_SECONDS, limit))
-                
+
                 articles_to_retry = [dict(row) for row in cursor.fetchall()]
-                
-                # Increment retry count and update last_analysis_attempt for selected articles
+                conn.commit()
+
                 if articles_to_retry:
-                    article_ids = [a['id'] for a in articles_to_retry]
-                    placeholders = ",".join("?" * len(article_ids))
-                    cursor.execute(f"""
-                        UPDATE articles
-                        SET analysis_retry_count = analysis_retry_count + 1,
-                            last_analysis_attempt = CURRENT_TIMESTAMP
-                        WHERE id IN ({placeholders})
-                    """, article_ids)
-                    conn.commit()
                     logger.debug(f"Prepared {len(articles_to_retry)} articles for re-analysis, incremented retry count.")
 
                 return articles_to_retry
@@ -553,12 +610,77 @@ class Database:
             logger.error(f"Error retrieving articles: {e}")
             return []
 
+    def get_article_titles_by_ids(self, article_ids: list) -> dict:
+        """Batch {id: title} lookup (avoids full-table scans in loops)."""
+        if not article_ids:
+            return {}
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                placeholders = ",".join("?" * len(article_ids))
+                cursor.execute(
+                    f"SELECT id, title FROM articles WHERE id IN ({placeholders})",
+                    list(article_ids)
+                )
+                return {row[0]: row[1] for row in cursor.fetchall()}
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching article titles by ids: {e}")
+            return {}
+
+    def set_article_analysis_by_id(self, article_id: int, analysis: str) -> bool:
+        """Update an article's analysis by ID (thread-safe, proper close)."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "UPDATE articles SET analysis = ? WHERE id = ?",
+                    (analysis, article_id)
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"Error updating analysis for article {article_id}: {e}")
+            return False
+
+    def get_article_id_by_link(self, link: str):
+        """Get an article ID by its unique link (avoids raw sqlite3 usage in callers)."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT id FROM articles WHERE link = ?", (link,))
+                row = cursor.fetchone()
+                return row[0] if row else None
+        except sqlite3.Error as e:
+            logger.debug(f"Could not retrieve article ID by link: {e}")
+            return None
+
+    def get_article_id_by_title(self, title: str):
+        """Get the most recent article ID matching a title (targeted lookup
+        instead of loading the whole table)."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id FROM articles WHERE title = ? ORDER BY id DESC LIMIT 1",
+                    (title,)
+                )
+                row = cursor.fetchone()
+                return row[0] if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Error looking up article id by title: {e}")
+            return None
+
     def mark_articles_as_processed(self, article_ids: list = None):
         """Mark articles as processed for daily synthesis."""
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
-                if article_ids:
+                if article_ids is not None:
+                    if not article_ids:
+                        # Explicit empty list = nothing to mark. Never fall
+                        # through to the "mark all" branch (data corruption).
+                        logger.debug("mark_articles_as_processed called with empty list, skipping")
+                        return
                     placeholders = ",".join("?" * len(article_ids))
                     cursor.execute(f"""
                         UPDATE articles
@@ -728,7 +850,6 @@ class Database:
                     INSERT OR IGNORE INTO article_topics (article_id, topic_id)
                     VALUES (?, ?)
                 """, (article_id, topic_id))
-                conn.commit()
 
                 # Update topic's latest_article_date to the max of current and article's date
                 cursor.execute("""
@@ -742,9 +863,9 @@ class Database:
                     processed_for_summary = 0
                     WHERE id = ?
                 """, (topic_id, topic_id))
+                # Single commit: link + metadata update are atomic together
                 conn.commit()
-
-                return cursor.rowcount > 0 or True  # INSERT OR IGNORE may return 0
+                return True
         except sqlite3.Error as e:
             logger.error(f"Error adding article to topic: {e}")
             return False
@@ -1035,9 +1156,13 @@ class Database:
             True if successful
         """
         import json
+        MAX_TRACKED_ARTICLE_IDS = 200
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
+                # Serialize concurrent suggestions of the same tag: take the
+                # write lock first so the read-modify-write cannot lose counts.
+                cursor.execute("BEGIN IMMEDIATE")
                 # Check if tag already exists
                 cursor.execute(
                     "SELECT id, article_count, sample_articles, article_ids FROM suggested_tags WHERE tag = ?",
@@ -1046,9 +1171,8 @@ class Database:
                 existing = cursor.fetchone()
 
                 if existing:
-                    # Increment count and update last_seen
+                    # Increment count in SQL (not from Python value) and update last_seen
                     tag_id, count, samples_json, ids_json = existing
-                    count += 1
                     samples = json.loads(samples_json) if samples_json else []
                     article_ids = json.loads(ids_json) if ids_json else []
 
@@ -1058,14 +1182,19 @@ class Database:
 
                     if article_id and article_id not in article_ids:
                         article_ids.append(article_id)
+                        # Bound the JSON blob so it cannot grow indefinitely
+                        if len(article_ids) > MAX_TRACKED_ARTICLE_IDS:
+                            article_ids = article_ids[-MAX_TRACKED_ARTICLE_IDS:]
 
                     cursor.execute("""
                         UPDATE suggested_tags
-                        SET article_count = ?, last_seen = CURRENT_TIMESTAMP,
-                            sample_articles = ?, article_ids = ?
+                        SET article_count = article_count + 1,
+                            last_seen = CURRENT_TIMESTAMP,
+                            sample_articles = ?,
+                            article_ids = ?
                         WHERE id = ?
-                    """, (count, json.dumps(samples), json.dumps(article_ids), tag_id))
-                    logger.debug(f"Suggested tag '{tag}' count incremented to {count}")
+                    """, (json.dumps(samples), json.dumps(article_ids), tag_id))
+                    logger.debug(f"Suggested tag '{tag}' count incremented to {count + 1}")
                 else:
                     # New suggestion
                     samples = [article_title] if article_title else []
@@ -1135,6 +1264,7 @@ class Database:
         """
         import json
         try:
+            # Phase 1: read candidates (connection closed before any writes)
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
@@ -1143,39 +1273,48 @@ class Database:
                 """, (min_count,))
                 candidates = cursor.fetchall()
 
-                approved = []
-                for tag_id, tag, existing_category, ids_json in candidates:
-                    category = category_hint or existing_category or "Threat_Actors"
+            if not candidates:
+                return []
+
+            approved = []
+            for tag_id, tag, existing_category, ids_json in candidates:
+                category = category_hint or existing_category or "Threat_Actors"
+
+                # Phase 2: apply the tag FIRST, with its own connection.
+                # (Running these while holding an open write transaction on the
+                # outer connection deadlocked SQLite: "database is locked" after
+                # 2 × busy_timeout, tags approved but never applied.)
+                article_ids = json.loads(ids_json) if ids_json else []
+                articles_updated = 0
+                if article_ids:
+                    articles_updated = self.add_tag_to_articles(article_ids, tag)
+                    logger.info(f"Retroactively applied {tag} to {articles_updated} original article(s)")
+
+                retroactive = 0
+                keyword_mappings = self._get_keyword_for_tag(tag)
+                if keyword_mappings:
+                    retroactive = self.retroactive_tag_articles(tag, keyword_mappings)
+                    logger.info(f"Retroactively scanned: {retroactive} additional articles matched {tag}")
+
+                # Phase 3: only mark approved once the application succeeded
+                with self._get_connection() as conn:
+                    cursor = conn.cursor()
                     cursor.execute("""
                         UPDATE suggested_tags
                         SET status = 'approved', category = ?
                         WHERE id = ?
                     """, (category, tag_id))
+                    conn.commit()
 
-                    # 1. Apply tag to original suggestion articles
-                    article_ids = json.loads(ids_json) if ids_json else []
-                    articles_updated = 0
-                    if article_ids:
-                        articles_updated = self.add_tag_to_articles(article_ids, tag)
-                        logger.info(f"Retroactively applied #{tag} to {articles_updated} original article(s)")
+                approved.append({
+                    "tag": tag,
+                    "category": category,
+                    "articles_updated": articles_updated,
+                    "retroactive_count": retroactive,
+                })
+                logger.info(f"Auto-approved tag: {tag} (count threshold met, category: {category})")
 
-                    # 2. Scan all articles for keyword matches
-                    retroactive = 0
-                    keyword_mappings = self._get_keyword_for_tag(tag)
-                    if keyword_mappings:
-                        retroactive = self.retroactive_tag_articles(tag, keyword_mappings)
-                        logger.info(f"Retroactively scanned: {retroactive} additional articles matched #{tag}")
-
-                    approved.append({
-                        "tag": tag,
-                        "category": category,
-                        "articles_updated": articles_updated,
-                        "retroactive_count": retroactive,
-                    })
-                    logger.info(f"Auto-approved tag: {tag} (count threshold met, category: {category})")
-
-                conn.commit()
-                return approved
+            return approved
         except sqlite3.Error as e:
             logger.error(f"Error auto-approving tags: {e}")
             return []
@@ -1341,8 +1480,9 @@ class Database:
         Also returns topic_id -> latest_article_date for sort override
         and topic_id -> list of related article source info.
         """
-        from datetime import datetime, timedelta
-        limit_date = (datetime.now() - timedelta(hours=retention_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        from datetime import datetime, timedelta, timezone
+        # articles.created_at is stored in UTC (CURRENT_TIMESTAMP); compare in UTC
+        limit_date = (datetime.now(timezone.utc) - timedelta(hours=retention_hours)).strftime("%Y-%m-%d %H:%M:%S")
 
         trending_articles = {}  # article_id -> topic_id
         topic_latest_dates = {}  # topic_id -> latest_article_date
@@ -1352,8 +1492,11 @@ class Database:
                 conn.row_factory = sqlite3.Row
                 cur = conn.cursor()
 
-                # Optimized query to get trending topics and their articles in one go
-                cur.execute(f"""
+                # One row per (topic, article). The previous version joined
+                # article_topics TWICE (a cartesian product), so the windowed
+                # count was n² instead of n — the trending threshold was
+                # effectively sqrt'd and related articles were duplicated.
+                cur.execute("""
                 WITH TopicArticleCounts AS (
                     SELECT
                         t.id AS topic_id,
@@ -1363,12 +1506,11 @@ class Database:
                         a.source,
                         a.link,
                         a.date,
-                        COUNT(at_count.article_id) OVER (PARTITION BY t.id) as article_count_for_topic,
+                        COUNT(*) OVER (PARTITION BY t.id) as article_count_for_topic,
                         MAX(a.created_at) OVER (PARTITION BY t.id) as latest_article_created_at
                     FROM topics t
                     JOIN article_topics at ON t.id = at.topic_id
                     JOIN articles a ON at.article_id = a.id
-                    JOIN article_topics at_count ON t.id = at_count.topic_id
                 )
                 SELECT
                     topic_id,

@@ -13,8 +13,23 @@ db = Database()
 cache = get_cache()
 
 
+def _article_tags(article: dict, db: Database) -> list:
+    """Tags for an article: parse the already-loaded tags_json column first,
+    falling back to a targeted query (avoids an N+1 SELECT per article)."""
+    raw = article.get("tags_json")
+    if raw:
+        try:
+            import json
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return db.get_article_tags(article.get("id", 0)) or []
+
+
 @router.get("/articles", response_model=ArticlesListResponse)
-async def search_articles(
+def search_articles(
     search: Optional[str] = Query(None),
     source: Optional[str] = Query(None, description="Comma-separated list of sources"),
     tag: Optional[str] = Query(None),
@@ -59,7 +74,7 @@ async def search_articles(
             tag_lower = tag.lower()
             filtered = [
                 a for a in filtered
-                if any(tag_lower in t.lower() for t in (db.get_article_tags(a.get("id", 0)) or []))
+                if any(tag_lower in t.lower() for t in _article_tags(a, db))
             ]
 
         if date_from:
@@ -76,7 +91,7 @@ async def search_articles(
             analysis = article.get("analysis") or cache.get_analysis(
                 article.get("title", ""), article.get("content", "")
             )
-            tags = db.get_article_tags(article.get("id", 0)) or []
+            tags = _article_tags(article, db)
             article_responses.append(ArticleResponse(
                 id=article.get("id", 0),
                 source=article.get("source", "Unknown"),

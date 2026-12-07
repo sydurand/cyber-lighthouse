@@ -5,6 +5,7 @@ from typing import Optional, List, Dict, Any
 
 from database import Database
 from logging_config import logger
+from utils import is_safe_external_url
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
@@ -26,6 +27,21 @@ class FeedsUpdate(BaseModel):
     feeds: List[FeedEntry]
 
 
+def _validate_feed_urls(feeds: List[dict]) -> None:
+    """
+    SSRF guard: a feed URL is fetched server-side, so it must be http(s)
+    and must not point at internal infrastructure (metadata endpoints,
+    localhost services, private ranges...).
+    """
+    for feed in feeds:
+        url = feed.get("url", "")
+        if not is_safe_external_url(url):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Feed URL rejected (must be http/https and non-internal): {url[:100]}"
+            )
+
+
 # ==================== RSS Feeds Endpoints (MUST be before /{key} routes) ====================
 
 @router.get("/feeds")
@@ -44,6 +60,7 @@ async def update_rss_feeds(feeds_update: FeedsUpdate) -> Dict[str, Any]:
     """Update the RSS feeds list."""
     try:
         feeds_data = [f.model_dump() if hasattr(f, 'model_dump') else f.dict() for f in feeds_update.feeds]
+        _validate_feed_urls(feeds_data)
         success = db.set_setting("rss_feeds", feeds_data, category="feeds")
         if not success:
             raise HTTPException(status_code=500, detail="Failed to update feeds")
@@ -63,6 +80,7 @@ async def add_rss_feed(feed: FeedEntry) -> Dict[str, Any]:
     try:
         feeds = db.get_setting("rss_feeds", [])
         feed_data = feed.model_dump() if hasattr(feed, 'model_dump') else feed.dict()
+        _validate_feed_urls([feed_data])
 
         # Check for duplicate name
         if any(f.get("name") == feed_data["name"] for f in feeds):
@@ -88,6 +106,7 @@ async def update_rss_feed(feed_name: str, feed_update: FeedEntry) -> Dict[str, A
     try:
         feeds = db.get_setting("rss_feeds", [])
         feed_data = feed_update.model_dump() if hasattr(feed_update, 'model_dump') else feed_update.dict()
+        _validate_feed_urls([feed_data])
 
         found = False
         for i, f in enumerate(feeds):

@@ -64,7 +64,7 @@ def get_start_time_iso() -> str:
 
 
 @router.get("/stats", response_model=StatisticsResponse)
-async def get_statistics() -> StatisticsResponse:
+def get_statistics() -> StatisticsResponse:
     """Get statistics and metrics."""
     try:
         articles = db.get_unprocessed_articles()
@@ -116,15 +116,17 @@ async def get_statistics() -> StatisticsResponse:
 
 
 @router.get("/system", response_model=SystemStatusResponse)
-async def get_system_status() -> SystemStatusResponse:
+def get_system_status() -> SystemStatusResponse:
     """Get system status including cache and API usage."""
     try:
         cache_stats = cache.get_stats()
         call_stats = call_counter.get_stats()
 
         db_size_mb = 0
-        if os.path.exists("articles.db"):
-            db_size_mb = os.path.getsize("articles.db") / (1024 * 1024)
+        # Use the configured database path (was hardcoded "articles.db",
+        # which was wrong in Docker where DATABASE_FILE=/app/data/articles.db)
+        if os.path.exists(db.db_file):
+            db_size_mb = os.path.getsize(db.db_file) / (1024 * 1024)
 
         cache_size_mb = cache_stats.get("cache_size_mb", 0)
 
@@ -170,7 +172,7 @@ async def get_version() -> dict:
 
 
 @router.get("/export/alerts")
-async def export_alerts(format: str = Query("markdown", pattern="^(markdown|csv)$"), limit: int = Query(100, ge=1, le=1000)):
+def export_alerts(format: str = Query("markdown", pattern="^(markdown|csv)$"), limit: int = Query(100, ge=1, le=1000)):
     """Export alerts to markdown or CSV as a downloadable file."""
     try:
         articles = db.get_all_articles()

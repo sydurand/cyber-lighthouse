@@ -6,6 +6,9 @@ dist/
 wheels/
 *.egg-info
 
+# Git history rewrite leftovers (must not be tracked)
+.git-rewrite/
+
 # Virtual environments
 .venv
 

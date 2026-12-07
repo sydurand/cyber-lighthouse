@@ -1,4 +1,6 @@
 """Topic clusters API routes."""
+import threading
+
 from fastapi import APIRouter, Query, HTTPException
 from fastapi.responses import JSONResponse
 
@@ -17,6 +19,9 @@ _recluster_progress = {
     "total": 0,
     "stats": {},
 }
+# Guard against two concurrent re-clusters (each one deletes ALL topics:
+# running two in parallel corrupts the topic tables).
+_recluster_lock = threading.Lock()
 
 
 def _get_recluster_progress():
@@ -30,7 +35,7 @@ async def get_recluster_progress() -> JSONResponse:
 
 
 @router.get("/topics")
-async def get_topics(
+def get_topics(
     limit: int = Query(100, ge=1, le=10000),
     offset: int = Query(0, ge=0),
 ) -> JSONResponse:
@@ -66,7 +71,7 @@ async def get_topics(
 
 
 @router.post("/topics/recluster")
-async def recluster_articles() -> JSONResponse:
+def recluster_articles() -> JSONResponse:
     """
     Re-run article clustering from scratch on ALL articles.
 
@@ -74,11 +79,22 @@ async def recluster_articles() -> JSONResponse:
     which fixes cases where similar articles were incorrectly split
     into separate topics due to missing embeddings or other issues.
 
+    Runs in the threadpool (sync def): it is CPU/IO-heavy (embeddings,
+    full-table DB writes) and would otherwise freeze the event loop.
+
     Returns statistics about the re-clustering operation.
     """
     from real_time import cluster_article_into_topics
     from config import Config
     import time
+
+    # Refuse concurrent runs — two parallel re-clusters would delete each
+    # other's topics mid-operation.
+    if not _recluster_lock.acquire(blocking=False):
+        return JSONResponse(
+            status_code=409,
+            content={"error": "A re-clustering operation is already in progress"}
+        )
 
     try:
         start_time = time.time()
@@ -204,6 +220,9 @@ async def recluster_articles() -> JSONResponse:
         })
 
     except Exception as e:
+        _recluster_progress.update({"active": False, "phase": "failed"})
         logger.error(f"Error during re-clustering: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Re-clustering failed: {str(e)}")
+    finally:
+        _recluster_lock.release()
 

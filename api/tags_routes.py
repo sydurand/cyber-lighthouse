@@ -43,7 +43,7 @@ async def get_available_tags() -> JSONResponse:
 
 
 @router.get("/tags/suggestions", response_model=TagSuggestionsListResponse)
-async def get_tag_suggestions(
+def get_tag_suggestions(
     status: str = Query("pending", pattern="^(pending|approved|rejected)$")
 ) -> TagSuggestionsListResponse:
     """Get AI-suggested tags that are not in the controlled vocabulary."""
@@ -74,7 +74,7 @@ async def get_tag_suggestions(
 
 
 @router.post("/tags/suggestions/{suggestion_id}/approve")
-async def approve_tag(suggestion_id: int, request: TagApprovalRequest = None) -> JSONResponse:
+def approve_tag(suggestion_id: int, request: TagApprovalRequest = None) -> JSONResponse:
     """
     Approve a suggested tag and add it to the controlled vocabulary in tags.json.
     The tag will be available immediately after approval.
@@ -96,14 +96,14 @@ async def approve_tag(suggestion_id: int, request: TagApprovalRequest = None) ->
         if article_ids:
             articles_updated = db.add_tag_to_articles(article_ids, tag_name)
             from utils import _tag_cache
-            for aid in article_ids:
+            # Batch fetch titles instead of loading the whole articles table
+            # once per article (was O(n²)).
+            titles = db.get_article_titles_by_ids(article_ids)
+            for aid, atitle in titles.items():
                 updated_tags = db.get_article_tags(aid)
                 if updated_tags:
-                    articles = db.get_all_articles()
-                    article = next((a for a in articles if a.get("id") == aid), None)
-                    if article:
-                        cache_key = hashlib.sha256(f"tags:{article.get('title', '')}".encode()).hexdigest()
-                        _tag_cache[cache_key] = updated_tags
+                    cache_key = hashlib.sha256(f"tags:{atitle}".encode()).hexdigest()
+                    _tag_cache[cache_key] = updated_tags
 
         success = db.approve_tag(suggestion_id, category)
         if not success:
@@ -127,15 +127,24 @@ async def approve_tag(suggestion_id: int, request: TagApprovalRequest = None) ->
         if tag_name not in _tags_config["categories"][category]:
             _tags_config["categories"][category].append(tag_name)
 
-            tags_file = os.path.join(os.path.dirname(os.path.dirname(__file__)), "tags.json")
-            with open(tags_file, "w", encoding="utf-8") as f:
-                json.dump(_tags_config, f, indent=2, ensure_ascii=False)
+            tags_file = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tags.json")
+            file_persisted = True
+            try:
+                # Atomic write (tmp + os.replace); utils helper adds a shared lock
+                from utils import _atomic_write_json
+                _atomic_write_json(tags_file, _tags_config)
+            except OSError as e:
+                # Read-only root filesystem (Docker): the tag is approved in
+                # the DB and in memory for this process, but not on disk.
+                file_persisted = False
+                logger.warning(f"Tag approved in DB but tags.json not writable: {e}")
 
             logger.info(f"Tag {tag_name} approved and added to {category} in tags.json")
             return JSONResponse(content={
                 "message": f"Tag {tag_name} approved and added to {category}",
                 "tag": tag_name,
                 "category": category,
+                "persisted_to_file": file_persisted,
                 "articles_retroactively_updated": articles_updated
             })
         else:
@@ -153,7 +162,7 @@ async def approve_tag(suggestion_id: int, request: TagApprovalRequest = None) ->
 
 
 @router.post("/tags/suggestions/{suggestion_id}/reject")
-async def reject_tag(suggestion_id: int) -> JSONResponse:
+def reject_tag(suggestion_id: int) -> JSONResponse:
     """Reject a suggested tag."""
     try:
         success = db.reject_tag(suggestion_id)
@@ -168,7 +177,7 @@ async def reject_tag(suggestion_id: int) -> JSONResponse:
 
 
 @router.delete("/tags/suggestions/{suggestion_id}")
-async def delete_tag_suggestion(suggestion_id: int) -> JSONResponse:
+def delete_tag_suggestion(suggestion_id: int) -> JSONResponse:
     """Delete a tag suggestion entirely."""
     try:
         success = db.delete_suggested_tag(suggestion_id)

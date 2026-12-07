@@ -1,4 +1,5 @@
 """FastAPI web server for Cyber-Lighthouse dashboard."""
+import hmac
 import os
 import time
 from datetime import datetime
@@ -13,7 +14,6 @@ import re
 
 from api import router, set_server_start_time
 from logging_config import logger
-from task_queue import get_task_queue
 from task_scheduler import get_scheduler
 
 
@@ -35,17 +35,22 @@ def get_version() -> str:
 
 API_KEY = os.getenv("API_KEY", "")
 
+# Paths that never require the API key (static assets, the dashboard shell,
+# docs and the unauthenticated health probe).
+_PUBLIC_PREFIXES = ("/static",)
+_PUBLIC_PATHS = ("/", "/health", "/docs", "/openapi.json", "/redoc")
+
 
 async def api_key_middleware(request: Request, call_next):
-    """Reject requests with invalid/missing API key if API_KEY env var is set."""
-    # Allow static files and docs through
+    """Reject /api/* requests with invalid/missing API key if API_KEY env var is set."""
     path = request.url.path
-    if path.startswith("/static") or path in ("/docs", "/openapi.json", "/redoc"):
+    if path in _PUBLIC_PATHS or path.startswith(_PUBLIC_PREFIXES) or not path.startswith("/api"):
         return await call_next(request)
 
     if API_KEY:
         provided_key = request.headers.get("X-API-Key", "")
-        if provided_key != API_KEY:
+        # Constant-time comparison to avoid leaking the key via timing
+        if not hmac.compare_digest(provided_key, API_KEY):
             return JSONResponse(
                 status_code=401,
                 content={"error": "Invalid or missing API key. Provide it via X-API-Key header."}
@@ -73,9 +78,8 @@ async def lifespan(app: FastAPI):
     else:
         logger.warning("API key authentication disabled — set API_KEY env var to protect access")
 
-    # Start task queue with 1 worker and 2s delay between tasks
-    task_queue = get_task_queue(num_workers=1, batch_delay=2)
-    logger.info(f"Task queue started with 1 worker (batch delay: 2s)")
+    # NOTE: TaskQueue was removed from startup: nothing ever submitted tasks
+    # to it (ai_tasks.py is called directly), so it only burned a polling thread.
 
     # Start background task scheduler (real-time monitoring + daily summaries)
     scheduler = get_scheduler()
@@ -87,7 +91,6 @@ async def lifespan(app: FastAPI):
     # Shutdown
     logger.info("Cyber-Lighthouse Dashboard server shutting down...")
     scheduler.stop()
-    task_queue.stop()
 
 
 # Create FastAPI app with lifespan
@@ -101,13 +104,16 @@ app = FastAPI(
 # Add API key middleware (runs first, before CORS)
 app.middleware("http")(api_key_middleware)
 
-# Add CORS middleware for local access
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS: same-origin by default. Only open to specific origins when explicitly
+# configured (allow_origins=["*"] let any website reach the API from a browser).
+_cors_origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 # Include API routes
 app.include_router(router)
@@ -139,7 +145,10 @@ async def health_check():
     try:
         from database import Database
         db = Database()
-        db.get_all_articles()
+        # Cheap probe: a COUNT(*) instead of loading every article into memory
+        # (this endpoint is hit by the Docker healthcheck every 60s).
+        with db._get_connection() as conn:
+            conn.execute("SELECT COUNT(*) FROM articles").fetchone()
     except Exception as e:
         issues.append(f"Database error: {str(e)}")
 
@@ -215,8 +224,8 @@ def main():
     uvicorn.run(
         app,
         host="0.0.0.0",
-        port=8000,
-        log_level="debug",
+        port=int(os.getenv("PORT", "8000")),
+        log_level=os.getenv("UVICORN_LOG_LEVEL", "info").lower(),
         timeout_keep_alive=5,       # Close idle connections after 5s
         limit_concurrency=100,      # Max concurrent connections
         backlog=128,               # Socket backlog size

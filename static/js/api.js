@@ -2,9 +2,45 @@
  * API Client for Cyber-Lighthouse Dashboard
  */
 
+// Only allow http(s) links from the API in href bindings — scraped article
+// links are external input and could be javascript:/data: URLs.
+const SAFE_URL_RE = /^https?:\/\//i;
+function sanitizeLinks(value) {
+  if (Array.isArray(value)) {
+    value.forEach(sanitizeLinks);
+  } else if (value && typeof value === "object") {
+    for (const key of Object.keys(value)) {
+      const child = value[key];
+      if (typeof child === "string" && /(link|url)/i.test(key)) {
+        if (child && !SAFE_URL_RE.test(child)) {
+          value[key] = "";
+        }
+      } else {
+        sanitizeLinks(child);
+      }
+    }
+  }
+  return value;
+}
+
 class APIClient {
   constructor(baseURL = "/api") {
     this.baseURL = baseURL;
+  }
+
+  /**
+   * Get the API key (set via ?api_key= in the URL, localStorage, or prompt)
+   */
+  getApiKey() {
+    let key = localStorage.getItem("lighthouse_api_key") || "";
+    if (!key) {
+      const urlKey = new URLSearchParams(window.location.search).get("api_key");
+      if (urlKey) {
+        key = urlKey;
+        localStorage.setItem("lighthouse_api_key", key);
+      }
+    }
+    return key;
   }
 
   /**
@@ -12,19 +48,36 @@ class APIClient {
    */
   async fetch(endpoint, options = {}) {
     try {
+      const headers = {
+        "Content-Type": "application/json",
+        ...options.headers,
+      };
+      const apiKey = this.getApiKey();
+      if (apiKey) {
+        headers["X-API-Key"] = apiKey;
+      }
+
       const response = await fetch(`${this.baseURL}${endpoint}`, {
-        headers: {
-          "Content-Type": "application/json",
-          ...options.headers,
-        },
         ...options,
+        headers,
       });
+
+      if (response.status === 401) {
+        // Ask for a key once and persist it, then let the caller retry
+        const entered = window.prompt("API key required (set on the server via API_KEY):");
+        if (entered) {
+          localStorage.setItem("lighthouse_api_key", entered);
+        }
+        throw new Error("Unauthorized — API key missing or invalid");
+      }
 
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`);
       }
 
-      return await response.json();
+      const data = await response.json();
+      // Defense in depth: neutralize unsafe links before Vue binds them to :href
+      return sanitizeLinks(data);
     } catch (error) {
       console.error(`API Error: ${endpoint}`, error);
       throw error;
@@ -134,10 +187,24 @@ class APIClient {
   }
 
   /**
+   * Headers incl. the API key when configured
+   */
+  authHeaders(extra = {}) {
+    const headers = { ...extra };
+    const apiKey = this.getApiKey();
+    if (apiKey) {
+      headers["X-API-Key"] = apiKey;
+    }
+    return headers;
+  }
+
+  /**
    * Export alerts
    */
   async exportAlerts(format = "markdown", limit = 100) {
-    const response = await fetch(`${this.baseURL}/export/alerts?format=${format}&limit=${limit}`);
+    const response = await fetch(`${this.baseURL}/export/alerts?format=${format}&limit=${limit}`, {
+      headers: this.authHeaders(),
+    });
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
     const content = await response.text();
@@ -152,7 +219,9 @@ class APIClient {
    * Export report
    */
   async exportReport(index, format = "markdown") {
-    const response = await fetch(`${this.baseURL}/export/report/${index}?format=${format}`);
+    const response = await fetch(`${this.baseURL}/export/report/${index}?format=${format}`, {
+      headers: this.authHeaders(),
+    });
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: "Export failed" }));
       return { error: error.detail || "Export failed" };

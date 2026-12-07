@@ -781,9 +781,11 @@ const app = createApp({
       if (typeof window.markdownit === 'function') {
         try {
           const md = window.markdownit({
-            html: true,
+            html: false,   // SECURITY: never render raw HTML from AI/scraped content (stored XSS via prompt injection)
             linkify: true,
             breaks: true,
+            // Only allow safe URL schemes inside markdown links
+            validateLink: (url) => /^(https?:|mailto:)/i.test((url || "").trim()),
           });
           return md.render(content);
         } catch (e) {
@@ -809,9 +811,11 @@ const app = createApp({
       if (typeof window.markdownit === 'function') {
         try {
           const md = window.markdownit({
-            html: true,
+            html: false,   // SECURITY: never render raw HTML from AI/scraped content (stored XSS via prompt injection)
             linkify: true,
             breaks: true,
+            // Only allow safe URL schemes inside markdown links
+            validateLink: (url) => /^(https?:|mailto:)/i.test((url || "").trim()),
           });
           return md.render(content);
         } catch (e) {

@@ -20,7 +20,7 @@ cache = get_cache()
 
 
 @router.get("/reports", response_model=ReportsListResponse)
-async def get_reports(
+def get_reports(
     limit: int = Query(10, ge=1, le=50),
 ) -> ReportsListResponse:
     """Get daily synthesis reports."""
@@ -82,7 +82,7 @@ async def get_reports(
 
 
 @router.get("/reports/{report_index}/toc")
-async def get_report_toc_endpoint(report_index: int) -> ReportWithTOC:
+def get_report_toc_endpoint(report_index: int) -> ReportWithTOC:
     """Get report with table of contents."""
     try:
         report = cache.get_synthesis_report_by_index(report_index)
@@ -124,7 +124,7 @@ async def get_report_toc_endpoint(report_index: int) -> ReportWithTOC:
 
 
 @router.get("/export/report/{report_index}")
-async def export_report(report_index: int, format: str = Query("markdown", pattern="^(markdown)$")):
+def export_report(report_index: int, format: str = Query("markdown", pattern="^(markdown)$")):
     """Export a specific report as a downloadable file."""
     try:
         report = cache.get_synthesis_report_by_index(report_index)

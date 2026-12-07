@@ -61,7 +61,15 @@ class AIClient:
         """Initialize Gemini provider."""
         from google import genai
         self.use_gemini = True
-        self.client = genai.Client(api_key=Config.GOOGLE_API_KEY)
+        # Apply the configured timeout at the SDK level: generate_content() had
+        # no timeout forwarding before, so callers' timeouts were silently ignored.
+        try:
+            from google.genai import types as genai_types
+            http_options = genai_types.HttpOptions(timeout=Config.GEMINI_TIMEOUT * 1000)
+            self.client = genai.Client(api_key=Config.GOOGLE_API_KEY, http_options=http_options)
+        except (AttributeError, TypeError):
+            # Older SDK without HttpOptions: fall back to default client
+            self.client = genai.Client(api_key=Config.GOOGLE_API_KEY)
         self.api_key = Config.GOOGLE_API_KEY
         self.model = Config.GEMINI_MODEL
         self.provider = "Gemini"
@@ -153,7 +161,7 @@ class AIClient:
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers=headers,
                     json=payload,
-                    timeout=timeout
+                    timeout=request_timeout  # was `timeout` -> None meant NO timeout at all
                 )
 
                 # Check for rate limit (429)
@@ -195,10 +203,12 @@ class AIClient:
                 logger.error(f"OpenRouter API error (attempt {attempt + 1}): {e}")
                 if attempt == max_retries - 1:
                     raise
+                time.sleep(retry_delay * (2 ** attempt))
             except Exception as e:
                 logger.error(f"Error generating content with OpenRouter (attempt {attempt + 1}): {e}")
                 if attempt == max_retries - 1:
                     raise
+                time.sleep(retry_delay * (2 ** attempt))
 
     def _gemini_generate(
         self,
@@ -220,7 +230,7 @@ class AIClient:
                 ),
             )
 
-            return response.text
+            return response.text or ""
 
         except Exception as e:
             logger.error(f"Error generating content with Gemini: {e}")
@@ -238,7 +248,8 @@ class AIClient:
         retry_delay = 2
         # Use passed timeout if provided, otherwise fall back to config
         request_timeout = timeout if timeout is not None else Config.OLLAMA_TIMEOUT
-        request_timeout = max(request_timeout, Config.OLLAMA_TIMEOUT) # Ensure timeout is at least the configured value
+        # (removed: max(..., Config.OLLAMA_TIMEOUT) used to override short caller
+        # timeouts like 30s with the 120s config floor)
 
         for attempt in range(max_retries):
             try:

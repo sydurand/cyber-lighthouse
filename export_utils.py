@@ -263,6 +263,19 @@ def export_alerts_to_markdown(alerts: List[Dict]) -> str:
     return '\n'.join(output)
 
 
+def _csv_safe(value) -> str:
+    """
+    Neutralize spreadsheet formula injection (CSV): alert titles/links come
+    from external RSS sources; a value starting with =, +, -, @, tab or CR
+    would be executed by Excel/LibreOffice when the export is opened.
+    QUOTE_ALL does NOT prevent this — the leading char must be escaped.
+    """
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
 def export_alerts_to_csv(alerts: List[Dict]) -> str:
     """Export alerts to CSV format."""
     output = io.StringIO()
@@ -279,13 +292,13 @@ def export_alerts_to_csv(alerts: List[Dict]) -> str:
     for alert in alerts:
         writer.writerow({
             'id': alert.get('id', ''),
-            'title': alert.get('title', ''),
-            'source': alert.get('source', ''),
+            'title': _csv_safe(alert.get('title', '')),
+            'source': _csv_safe(alert.get('source', '')),
             'date': alert.get('date', ''),
             'severity': alert.get('severity', 'medium'),
-            'tags': '; '.join(alert.get('tags', [])),
-            'link': alert.get('link', ''),
-            'analysis': alert.get('analysis', '')[:500]  # Truncate for CSV
+            'tags': _csv_safe('; '.join(alert.get('tags', []))),
+            'link': _csv_safe(alert.get('link', '')),
+            'analysis': _csv_safe(alert.get('analysis', '')[:500])  # Truncate for CSV
         })
     
     return output.getvalue()

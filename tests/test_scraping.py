@@ -26,15 +26,12 @@ class TestArticleScraping:
         url = "https://example.com/article"
         scraped_content = "Full article content extracted by trafilatura"
 
-        mock_response = MagicMock()
-        mock_response.text = scraped_content
-        mock_response.raise_for_status = MagicMock()
         mock_tf = MagicMock()
         mock_tf.extract.return_value = scraped_content
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response) as mock_get:
+                with patch('utils.safe_get', return_value=("<html>" + scraped_content + "</html>").encode()) as mock_get:
                     with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                         result = fetch_full_article_content(url, rss_content)
 
@@ -69,15 +66,12 @@ class TestArticleScraping:
         rss_content = "Short content"
         url = "https://example.com/article"
 
-        mock_response = MagicMock()
-        mock_response.text = "<html>...</html>"
-        mock_response.raise_for_status = MagicMock()
         mock_tf = MagicMock()
         mock_tf.extract.return_value = None
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response):
+                with patch('utils.safe_get', return_value=b"<html>...</html>"):
                     with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                         result = fetch_full_article_content(url, rss_content)
 
@@ -91,20 +85,28 @@ class TestArticleScraping:
         scraped = "Scraped content"
         custom_timeout = 60
 
-        mock_response = MagicMock()
-        mock_response.text = scraped
-        mock_response.raise_for_status = MagicMock()
         mock_tf = MagicMock()
         mock_tf.extract.return_value = scraped
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response) as mock_get:
+                with patch('utils.safe_get', return_value=scraped.encode()) as mock_get:
                     with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                         fetch_full_article_content(url, rss_content, timeout=custom_timeout)
 
         mock_get.assert_called_once()
         assert mock_get.call_args.kwargs['timeout'] == custom_timeout
+
+    def test_fetch_full_article_content_rejects_unsafe_url(self, mock_config):
+        """SSRF guard: safe_get refuses internal URLs before any request."""
+        from utils import safe_get
+        # Loopback / metadata addresses must be rejected without any HTTP call
+        with patch('utils.requests.get') as mock_req:
+            for bad in ("http://127.0.0.1/admin", "http://169.254.169.254/latest/meta-data/",
+                        "ftp://example.com/file", "http://localhost:11434/api/generate"):
+                with pytest.raises(ValueError):
+                    safe_get(bad)
+        mock_req.assert_not_called()
 
     def test_fetch_full_article_content_length_limit(self, mock_config):
         """Test that extracted content is limited to 5000 characters."""
@@ -113,15 +115,12 @@ class TestArticleScraping:
         url = "https://example.com/article"
         long_content = "x" * 10000
 
-        mock_response = MagicMock()
-        mock_response.text = "<html>...</html>"
-        mock_response.raise_for_status = MagicMock()
         mock_tf = MagicMock()
         mock_tf.extract.return_value = long_content
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response):
+                with patch('utils.safe_get', return_value=b"<html>...</html>"):
                     with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                         result = fetch_full_article_content(url, rss_content)
 
@@ -135,7 +134,7 @@ class TestArticleScraping:
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', side_effect=Exception("Network error")):
+                with patch('utils.safe_get', side_effect=Exception("Network error")):
                     result = fetch_full_article_content(url, rss_content)
 
         assert result == rss_content
@@ -147,15 +146,12 @@ class TestArticleScraping:
         url = "https://example.com/article"
         scraped = "Scraped content"
 
-        mock_response = MagicMock()
-        mock_response.text = scraped
-        mock_response.raise_for_status = MagicMock()
         mock_tf = MagicMock()
         mock_tf.extract.return_value = scraped
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response):
+                with patch('utils.safe_get', return_value=scraped.encode()):
                     with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                         result = fetch_full_article_content(url, rss_content)
 
@@ -191,15 +187,12 @@ class TestScrapingIntegration:
         url = "https://example.com/article"
         scraped = "Full content"
 
-        mock_response = MagicMock()
-        mock_response.text = scraped
-        mock_response.raise_for_status = MagicMock()
         mock_tf = MagicMock()
         mock_tf.extract.return_value = scraped
 
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response):
+                with patch('utils.safe_get', return_value=scraped.encode()):
                     with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                         result = fetch_full_article_content(url, rss_content)
                         assert url == url
@@ -213,16 +206,12 @@ class TestScrapingIntegration:
             ("https://example.com/3", "Short3", "Full3"),
         ]
 
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-
         with patch('utils.Config', mock_config):
             with patch('utils.logger'):
-                with patch('utils.requests.get', return_value=mock_response):
-                    for url, rss, expected_full in articles:
-                        mock_tf = MagicMock()
-                        mock_tf.extract.return_value = expected_full
-                        mock_response.text = expected_full
+                for url, rss, expected_full in articles:
+                    mock_tf = MagicMock()
+                    mock_tf.extract.return_value = expected_full
+                    with patch('utils.safe_get', return_value=expected_full.encode()):
                         with patch.dict(sys.modules, {'trafilatura': mock_tf}):
                             result = fetch_full_article_content(url, rss)
                         assert result == expected_full

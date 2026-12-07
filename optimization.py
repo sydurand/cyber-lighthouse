@@ -250,24 +250,37 @@ def optimize_for_rate_limit() -> dict:
 
 
 class APICallCounter:
-    """Track API call usage to monitor rate limits (OpenRouter aware)."""
+    """Track API call usage to monitor rate limits (OpenRouter aware).
+
+    Thread-safe: the counter is shared by the scheduler threads, the queue
+    worker and API request threads.
+    """
 
     def __init__(self):
         """Initialize counter."""
+        self._state_lock = threading.Lock()
         self.calls_this_minute = 0
         self.last_reset = None
         self.total_calls_today = 0
+        self._day = None
         # OpenRouter free tier: varies by model, typically 10-20 req/min
         # We use a conservative estimate of 10 req/min to be safe
         self.rate_limit_per_minute = 10
 
     def _check_and_reset_if_needed(self):
-        """Reset minute counter if a minute has passed."""
+        """Reset minute counter if a minute has passed. Caller must hold _state_lock."""
         import time
         current_time = time.time()
         if self.last_reset is None or (current_time - self.last_reset) >= 60:
             self.calls_this_minute = 0
             self.last_reset = current_time
+        # Daily reset so total_calls_today actually means "today"
+        today = time.strftime("%Y-%m-%d")
+        if self._day is None:
+            self._day = today
+        elif today != self._day:
+            self._day = today
+            self.total_calls_today = 0
 
     def add_call(self, count: int = 1):
         """
@@ -276,33 +289,51 @@ class APICallCounter:
         Args:
             count: Number of calls made
         """
-        self._check_and_reset_if_needed()
-        self.calls_this_minute += count
-        self.total_calls_today += count
-        remaining = self.get_remaining_quota()
-        logger.debug(f"API call recorded: {count} (minute: {self.calls_this_minute}/{self.rate_limit_per_minute}, remaining: {remaining}, today: {self.total_calls_today})")
+        with self._state_lock:
+            self._check_and_reset_if_needed()
+            self.calls_this_minute += count
+            self.total_calls_today += count
+            remaining = max(0, self.rate_limit_per_minute - self.calls_this_minute)
+            total = self.total_calls_today
+        logger.debug(f"API call recorded: {count} (minute: {self.calls_this_minute}/{self.rate_limit_per_minute}, remaining: {remaining}, today: {total})")
+
+    def try_acquire(self, count: int = 1) -> bool:
+        """
+        Atomically check quota and reserve the call(s).
+
+        Preferred over `if can_make_call(): ... add_call()` which is a
+        check-then-act race allowing the per-minute quota to be exceeded.
+        """
+        with self._state_lock:
+            self._check_and_reset_if_needed()
+            if self.calls_this_minute + count > self.rate_limit_per_minute:
+                logger.warning(f"Rate limit reached: {self.calls_this_minute}/{self.rate_limit_per_minute} calls this minute")
+                return False
+            self.calls_this_minute += count
+            self.total_calls_today += count
+            return True
 
     def get_remaining_quota(self) -> int:
         """Get remaining API calls before hitting OpenRouter rate limit."""
-        self._check_and_reset_if_needed()
-        return max(0, self.rate_limit_per_minute - self.calls_this_minute)
+        with self._state_lock:
+            self._check_and_reset_if_needed()
+            return max(0, self.rate_limit_per_minute - self.calls_this_minute)
 
     def can_make_call(self) -> bool:
-        """Check if we have quota remaining."""
-        remaining = self.get_remaining_quota()
-        if remaining <= 0:
-            logger.warning(f"Rate limit reached: {self.calls_this_minute}/{self.rate_limit_per_minute} calls this minute")
-        return remaining > 0
+        """Check if we have quota remaining (does NOT reserve — prefer try_acquire)."""
+        return self.get_remaining_quota() > 0
 
     def get_stats(self) -> dict:
         """Get usage statistics."""
-        return {
-            "calls_this_minute": self.calls_this_minute,
-            "rate_limit_per_minute": self.rate_limit_per_minute,
-            "remaining_quota": self.get_remaining_quota(),
-            "total_calls_today": self.total_calls_today,
-            "will_exceed_limit": self.calls_this_minute >= self.rate_limit_per_minute
-        }
+        with self._state_lock:
+            self._check_and_reset_if_needed()
+            return {
+                "calls_this_minute": self.calls_this_minute,
+                "rate_limit_per_minute": self.rate_limit_per_minute,
+                "remaining_quota": max(0, self.rate_limit_per_minute - self.calls_this_minute),
+                "total_calls_today": self.total_calls_today,
+                "will_exceed_limit": self.calls_this_minute >= self.rate_limit_per_minute,
+            }
 
 
 # Global counter instance with thread safety

@@ -1,11 +1,14 @@
 """Daily threat intelligence summary generation and archival."""
 from datetime import datetime, timedelta
+from typing import Optional
+from contextlib import closing
 import os
 import json
 
 from config import Config
 from logging_config import logger
 from database import Database
+from cache import get_cache
 from ai_client import get_ai_client
 from utils import send_teams_notification
 import feedparser
@@ -67,7 +70,11 @@ def fetch_cisa_context():
     """Fetches the latest CISA Known Exploited Vulnerabilities context."""
     logger.info("Fetching CISA context...")
     try:
-        feed = feedparser.parse(Config.CISA_KEV_URL)
+        from utils import safe_get
+        # Explicit timeout + SSRF/size guard (feedparser on a bare URL had none)
+        body = safe_get(Config.CISA_KEV_URL, timeout=Config.RSS_TIMEOUT,
+                        max_bytes=20 * 1024 * 1024)
+        feed = feedparser.parse(body)
         entries = feed.entries[:15] if hasattr(feed, 'entries') else []
         cisa_summary = "\n".join([
             f"- {entry.title}: {entry.get('summary', '')[:200]}"
@@ -79,36 +86,28 @@ def fetch_cisa_context():
         return "No recent CISA data available."
 
 
-def cache_synthesis_report(summary_text, topics, articles_hash):
-    """Saves the synthesis report to the cache for the web interface."""
-    cache_file = "cache/ai_responses.json"
-    cache_data = {}
+def cache_synthesis_report(summary_text, topics, articles_hash, report_date: str = None):
+    """Saves the synthesis report to the cache for the web interface.
 
-    # Load existing cache
-    if os.path.exists(cache_file):
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                cache_data = json.load(f)
-        except Exception as e:
-            logger.warning(f"Failed to load cache, starting fresh: {e}")
-
-    # Create cache entry with the format expected by /api/reports endpoint
+    Writes through the shared ResponseCache singleton so this cannot
+    clobber (or be clobbered by) concurrent analysis-cache writes — the
+    previous direct file read-modify-write raced with ResponseCache and
+    could corrupt or lose entries.
+    """
     cache_key = f"synthesis:{articles_hash}"
-    cache_data[cache_key] = {
+    today = datetime.now().strftime("%Y-%m-%d")
+    entry = {
         "type": "synthesis",
         "content": summary_text,
         "articles_count": len(topics),
-        "generated_date": datetime.now().strftime("%Y-%m-%d"),
+        # generated_date = the day the report covers, not the day it ran
+        "generated_date": report_date or today,
         "timestamp": datetime.now().isoformat(),
-        "created_at": datetime.now().isoformat(),
+        "created_at": today,
         "response": summary_text  # Keep for backward compatibility
     }
-
-    # Save cache
     try:
-        os.makedirs(os.path.dirname(cache_file), exist_ok=True)
-        with open(cache_file, "w", encoding="utf-8") as f:
-            json.dump(cache_data, f, indent=2, ensure_ascii=False)
+        get_cache().set_entry(cache_key, entry)
         logger.info(f"Synthesis report cached with key: {cache_key}")
     except Exception as e:
         logger.error(f"Failed to cache synthesis report: {e}")
@@ -146,7 +145,9 @@ def clean_old_topics(hours_limit=72):
 
     try:
         import sqlite3
-        with sqlite3.connect(db.db_file) as conn:
+        # closing() guarantees the connection is actually closed
+        # (`with sqlite3.connect(...)` only commits/rolls back).
+        with closing(sqlite3.connect(db.db_file)) as conn:
             cursor = conn.cursor()
             # Get old topics that are NOT actively trending
             # A topic is "active" if it has enough articles AND at least one recent
@@ -299,15 +300,8 @@ STRICT FORMATTING RULES:
         # Archive locally
         archive_report_locally(summary_text)
 
-        # Cache for web interface (use date as cache key)
-        cache_key = f"daily_summary:{date_str}"
-        cache_data = {
-            "date": date_str,
-            "content": summary_text,
-            "articles_count": len(topics),
-            "generated_at": datetime.now().isoformat(),
-        }
-        cache_synthesis_report(summary_text, topics, cache_key)
+        # Cache for web interface (keyed by the covered date)
+        cache_synthesis_report(summary_text, topics, date_str, report_date=date_str)
 
         # Mark processed topics as summarized
         topic_ids_processed = [t['id'] for t in topics]

@@ -50,7 +50,7 @@ def _get_trending_topic_map():
 
 
 @router.get("/alerts", response_model=AlertsListResponse)
-async def get_alerts(
+def get_alerts(
     limit: int = Query(20, ge=1, le=10000),
     offset: int = Query(0, ge=0),
     deduplicate: bool = Query(False, description="Deduplicate similar alerts using AI"),
@@ -197,7 +197,7 @@ async def get_alerts(
 
 
 @router.get("/alerts/{alert_id}", response_model=AlertResponse)
-async def get_alert(alert_id: int) -> AlertResponse:
+def get_alert(alert_id: int) -> AlertResponse:
     """Get a single alert by ID."""
     try:
         articles, _ = db.get_articles(article_id=alert_id)
@@ -252,9 +252,9 @@ async def reanalyze_alert(alert_id: int) -> dict:
         # Get cache instance and clear any cached error state
         cache = get_cache()
 
-        # Get article from database
-        articles = db.get_all_articles()
-        article = next((a for a in articles if a.get("id") == alert_id), None)
+        # Get article from database (targeted query instead of loading all)
+        articles, _ = db.get_articles(article_id=alert_id)
+        article = articles[0] if articles else None
 
         if not article:
             raise HTTPException(status_code=404, detail=f"Alert {alert_id} not found")
@@ -306,19 +306,10 @@ async def reanalyze_alert(alert_id: int) -> dict:
         success = db.set_article_analysis(article.get("link", ""), new_analysis)
         if not success:
             logger.warning(f"Failed to update analysis in DB for alert {alert_id}, trying by ID...")
-            # Fallback: update by article ID if link doesn't work
-            try:
-                import sqlite3
-                with sqlite3.connect(db.db_file) as conn:
-                    cursor = conn.cursor()
-                    cursor.execute("UPDATE articles SET analysis = ? WHERE id = ?", (new_analysis, alert_id))
-                    conn.commit()
-                    if cursor.rowcount > 0:
-                        logger.info(f"Updated analysis by ID for alert {alert_id}")
-                    else:
-                        raise Exception(f"No article found with ID {alert_id}")
-            except Exception as db_error:
-                logger.error(f"Failed to update analysis by ID: {db_error}")
+            # Fallback: update by article ID through the Database layer
+            # (raw sqlite3.connect bypassed PRAGMs/connection lifecycle)
+            if not db.set_article_analysis_by_id(alert_id, new_analysis):
+                logger.error(f"Failed to update analysis by ID for alert {alert_id}")
                 raise HTTPException(
                     status_code=500,
                     detail="Analysis succeeded but failed to update database"

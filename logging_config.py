@@ -5,11 +5,25 @@ from pathlib import Path
 import os
 
 
+def _resolve_log_level(default: int = logging.INFO) -> int:
+    """Parse LOG_LEVEL env var safely (invalid values fall back instead of
+    crashing the whole app at import time)."""
+    raw = os.getenv("LOG_LEVEL", "").strip().upper()
+    if not raw:
+        return default
+    level = logging.getLevelName(raw)
+    if not isinstance(level, int):
+        # getLevelName returns a string for unknown levels
+        return default
+    return level
+
+
 def setup_logging():
     """Set up logging with both console and file handlers."""
+    console_level = _resolve_log_level()
     # Create logger
     logger = logging.getLogger("cyber_lighthouse")
-    logger.setLevel(getattr(logging, os.getenv("LOG_LEVEL", "INFO")))
+    logger.setLevel(console_level)
 
     # Remove existing handlers to avoid duplicates
     logger.handlers.clear()
@@ -22,7 +36,7 @@ def setup_logging():
 
     # Console handler (all messages)
     console_handler = logging.StreamHandler()
-    console_handler.setLevel(getattr(logging, os.getenv("LOG_LEVEL", "INFO")))
+    console_handler.setLevel(console_level)
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
 
