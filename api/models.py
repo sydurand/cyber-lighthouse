@@ -84,6 +84,10 @@ class StatisticsResponse(BaseModel):
     cache_hit_rate: float = Field(description="Percentage of API calls saved by cache")
     api_calls_made: int
     api_calls_saved: int
+    severity_counts: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Stored alert count per severity, for the dashboard distribution"
+    )
 
 
 class CacheStatsResponse(BaseModel):
@@ -126,6 +130,10 @@ class FilterStats(BaseModel):
     articles_after_dedup: int = Field(description="Articles after deduplication")
     duplicates_grouped: int = Field(description="Duplicate articles grouped")
     trending_tags: Dict[str, TrendingTagInfo] = Field(description="Top trending security tags with counts")
+    severity_counts: Dict[str, int] = Field(
+        default_factory=dict,
+        description="Alert count per severity across the whole filtered set, not just this page"
+    )
 
 
 class AlertsListResponse(BaseModel):

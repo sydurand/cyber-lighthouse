@@ -35,6 +35,7 @@ def search_articles(
     tag: Optional[str] = Query(None),
     date_from: Optional[str] = Query(None),
     date_to: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None, description="critical, high, medium or low"),
     limit: int = Query(20, ge=1, le=10000),
     offset: int = Query(0, ge=0),
 ) -> ArticlesListResponse:
@@ -42,11 +43,12 @@ def search_articles(
     Search and filter articles.
 
     Args:
-        search: Search term in title or content
+        search: Search term in title, analysis or content
         source: Filter by source(s) (comma-separated for multiple)
         tag: Filter by tag (case-insensitive partial match)
         date_from: Start date (YYYY-MM-DD)
         date_to: End date (YYYY-MM-DD)
+        severity: Filter by stored severity (critical/high/medium/low)
         limit: Number of articles to return (max 10000)
         offset: Number of articles to skip
 
@@ -54,40 +56,25 @@ def search_articles(
         Filtered list of articles
     """
     try:
-        articles = db.get_all_articles()
-
-        filtered = articles
-        if search:
-            search_lower = search.lower()
-            filtered = [
-                a for a in filtered
-                if search_lower in a.get("title", "").lower()
-                or search_lower in a.get("content", "").lower()
-            ]
-
-        if source:
-            sources = [s.strip() for s in source.split(",") if s.strip()]
-            if sources:
-                filtered = [a for a in filtered if a.get("source") in sources]
-
-        if tag:
-            tag_lower = tag.lower()
-            filtered = [
-                a for a in filtered
-                if any(tag_lower in t.lower() for t in _article_tags(a, db))
-            ]
-
-        if date_from:
-            filtered = [a for a in filtered if a.get("date", "") >= date_from]
-
-        if date_to:
-            filtered = [a for a in filtered if a.get("date", "") <= date_to]
-
-        filtered_sorted = sorted(filtered, key=lambda x: x.get("date", ""), reverse=True)
-        paginated = filtered_sorted[offset : offset + limit]
+        # Filters, ordering and the page window are applied by the database:
+        # this endpoint used to load the whole articles table and filter it in
+        # Python on every call (the dashboard polled it every 30s).
+        source_list = (
+            [s.strip() for s in source.split(",") if s.strip()] if source else None
+        )
+        articles, total_count = db.get_articles(
+            search=search,
+            sources=source_list,
+            tag=tag,
+            severity=severity,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
 
         article_responses = []
-        for article in paginated:
+        for article in articles:
             analysis = article.get("analysis") or cache.get_analysis(
                 article.get("title", ""), article.get("content", "")
             )
@@ -101,13 +88,15 @@ def search_articles(
                 date=article.get("date", ""),
                 analysis=analysis,
                 processed_for_daily=article.get("processed_for_daily", False),
-                severity=article.get("severity", "medium"),
+                # Stored with the analysis now; the old fallback made every row
+                # of the history read "medium" because the column did not exist.
+                severity=article.get("severity") or "medium",
                 tags=tags,
             ))
 
         return ArticlesListResponse(
             articles=article_responses,
-            total_count=len(filtered_sorted),
+            total_count=total_count,
             limit=limit,
             offset=offset,
         )

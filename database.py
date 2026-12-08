@@ -16,6 +16,13 @@ def _is_duplicate_column_error(error: Exception) -> bool:
     return "duplicate column name" in str(error).lower()
 
 
+def _like_pattern(value: str) -> str:
+    """Wrap user input for a LIKE comparison, escaping the SQL wildcards so a
+    searched '%' or '_' matches literally instead of broadening the filter."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 class Database:
     """SQLite database manager for articles."""
 
@@ -91,6 +98,7 @@ class Database:
                         processed_for_daily BOOLEAN DEFAULT 0,
                         analysis_retry_count INTEGER DEFAULT 0,
                         last_analysis_attempt TIMESTAMP,
+                        severity TEXT,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
@@ -137,6 +145,20 @@ class Database:
                 except sqlite3.OperationalError as e:
                     if not _is_duplicate_column_error(e):
                         logger.error(f"Migration failed: {e}")
+
+                # Migration: Add severity column if it doesn't exist.
+                # Severity used to be recomputed from the analysis text on every
+                # API request, so it could not be filtered or paginated in SQL.
+                try:
+                    cursor.execute("ALTER TABLE articles ADD COLUMN severity TEXT")
+                    logger.info("Migration: Added severity column to articles table")
+                except sqlite3.OperationalError as e:
+                    if not _is_duplicate_column_error(e):
+                        logger.error(f"Migration failed: {e}")
+                try:
+                    cursor.execute("CREATE INDEX IF NOT EXISTS idx_articles_severity ON articles(severity)")
+                except sqlite3.OperationalError as e:
+                    logger.error(f"Index creation failed: {e}")
                 
                 # Migration: Add rapid_alert_sent column to topics table
                 try:
@@ -192,6 +214,15 @@ class Database:
                         logger.info(f"Migration: Backfilled latest_article_date for {cursor.rowcount} topic(s)")
                 except sqlite3.OperationalError as e:
                     logger.error(f"Migration backfill failed: {e}")
+
+                # Backfill severity for articles analysed before the column existed.
+                # detect_severity_with_ai() is pure text parsing (no AI/network call),
+                # so a single pass is cheap. Idempotent: it only touches rows where the
+                # column is still NULL; unanalysed rows are filled lazily at write time.
+                try:
+                    self._backfill_missing_severity(cursor)
+                except Exception as e:
+                    logger.warning(f"Severity backfill skipped: {e}")
 
                 # Suggested tags table (AI-detected emerging tags)
                 cursor.execute("""
@@ -332,6 +363,81 @@ class Database:
             logger.error(f"Error adding article: {e}")
             return False
 
+    @staticmethod
+    def _sync_severity(cursor, article_id: int = None, link: str = None) -> None:
+        """Recompute and store an article's severity from its analysis.
+
+        detect_severity_with_ai() is pure text parsing (no AI/network call), so
+        deriving the column here is cheap and keeps it consistent with both the
+        analysis and the tags, which is what the alert list filters and sorts on.
+        """
+        from export_utils import detect_severity_with_ai
+
+        if article_id is not None:
+            row = cursor.execute(
+                "SELECT id, title, analysis, tags_json FROM articles WHERE id = ?",
+                (article_id,),
+            ).fetchone()
+        else:
+            row = cursor.execute(
+                "SELECT id, title, analysis, tags_json FROM articles WHERE link = ?",
+                (link,),
+            ).fetchone()
+        if row is None:
+            return
+
+        analysis = row[2] or ""
+        if not analysis:
+            return  # nothing to derive from: stays NULL until the analysis lands
+
+        try:
+            tags = json.loads(row[3]) if row[3] else []
+        except (TypeError, ValueError):
+            tags = []
+        if not isinstance(tags, list):
+            tags = []
+
+        severity = detect_severity_with_ai(analysis, row[1] or "", tags)
+        cursor.execute("UPDATE articles SET severity = ? WHERE id = ?", (severity, row[0]))
+
+    def _backfill_missing_severity(self, cursor, batch_size: int = 500,
+                                  max_rows: int = 20000) -> int:
+        """Fill the severity column for articles analysed before it existed.
+
+        Only touches rows still NULL, so it is idempotent and costs nothing once
+        the migration has run. Articles with no analysis stay NULL by design.
+        """
+        from export_utils import detect_severity_with_ai
+
+        rows = cursor.execute(
+            """SELECT id, title, analysis, tags_json FROM articles
+               WHERE severity IS NULL AND analysis IS NOT NULL AND analysis != ''
+               ORDER BY id DESC LIMIT ?""",
+            (max_rows,),
+        ).fetchall()
+        if not rows:
+            return 0
+
+        updates = []
+        for row in rows:
+            try:
+                tags = json.loads(row[3]) if row[3] else []
+            except (TypeError, ValueError):
+                tags = []
+            if not isinstance(tags, list):
+                tags = []
+            severity = detect_severity_with_ai(row[2] or "", row[1] or "", tags)
+            updates.append((severity, row[0]))
+
+        for start in range(0, len(updates), batch_size):
+            cursor.executemany(
+                "UPDATE articles SET severity = ? WHERE id = ?",
+                updates[start:start + batch_size],
+            )
+
+        logger.info(f"Migration: Backfilled severity for {len(updates)} article(s)")
+        return len(updates)
+
     def set_article_analysis(self, link: str, analysis: str) -> bool:
         """
         Update the analysis for an article by link.
@@ -353,8 +459,11 @@ class Database:
                         last_analysis_attempt = CURRENT_TIMESTAMP
                     WHERE link = ?
                 """, (analysis, link))
+                updated = cursor.rowcount
+                if updated:
+                    self._sync_severity(cursor, link=link)
                 conn.commit()
-            success = cursor.rowcount > 0
+            success = updated > 0
             if success:
                 logger.debug(f"Analysis stored for article: {link[:60]}...")
             return success
@@ -382,8 +491,12 @@ class Database:
                     SET tags_json = ?
                     WHERE id = ?
                 """, (json.dumps(tags), article_id))
+                updated = cursor.rowcount
+                if updated:
+                    # Severity keywords can come from the tags too
+                    self._sync_severity(cursor, article_id=article_id)
                 conn.commit()
-                return cursor.rowcount > 0
+                return updated > 0
         except sqlite3.Error as e:
             logger.error(f"Error setting article tags: {e}")
             return False
@@ -575,69 +688,363 @@ class Database:
             logger.error(f"Error retrieving articles needing analysis with retry logic: {e}")
             return []
 
+    @staticmethod
+    def _article_where(article_id: Optional[int] = None,
+                       date_from: Optional[str] = None,
+                       date_to: Optional[str] = None,
+                       search: Optional[str] = None,
+                       sources: Optional[list] = None,
+                       tag: Optional[str] = None,
+                       severity: Optional[str] = None,
+                       alias: str = "a") -> tuple[str, list]:
+        """Build the WHERE clause + bound parameters shared by every article
+        query (list, severity counts, tag counts) so a filter can never mean two
+        different things depending on the endpoint. Values are always bound,
+        LIKE wildcards in user input are escaped."""
+        q = f"{alias}." if alias else ""
+        clauses = []
+        params = []
+
+        if article_id is not None:
+            clauses.append(f"{q}id = ?")
+            params.append(article_id)
+        if date_from:
+            clauses.append(f"{q}date >= ?")
+            params.append(date_from)
+        if date_to:
+            clauses.append(f"{q}date <= ?")
+            params.append(date_to)
+        if severity:
+            clauses.append(f"{q}severity = ?")
+            params.append(severity.strip().lower())
+        if sources:
+            wanted = [s for s in sources if s]
+            if wanted:
+                clauses.append(f"{q}source IN (" + ", ".join("?" * len(wanted)) + ")")
+                params.extend(wanted)
+        if search:
+            pattern = _like_pattern(search.lower())
+            clauses.append(
+                f"(LOWER({q}title) LIKE ? ESCAPE '\\' "
+                f"OR LOWER(COALESCE({q}analysis, '')) LIKE ? ESCAPE '\\' "
+                f"OR LOWER(COALESCE({q}content, '')) LIKE ? ESCAPE '\\')"
+            )
+            params.extend([pattern, pattern, pattern])
+        if tag:
+            clauses.append(f"LOWER(COALESCE({q}tags_json, '')) LIKE ? ESCAPE '\\'")
+            params.append(_like_pattern(tag.lower()))
+
+        where_sql = "WHERE " + " AND ".join(clauses) if clauses else ""
+        return where_sql, params
+
     def get_articles(
         self,
         article_id: Optional[int] = None,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
+        search: Optional[str] = None,
+        sources: Optional[list] = None,
+        tag: Optional[str] = None,
+        severity: Optional[str] = None,
         limit: Optional[int] = None,
-        offset: Optional[int] = None
+        offset: Optional[int] = None,
+        trending_recent_hours: Optional[int] = None,
+        trending_min_articles: Optional[int] = None,
     ) -> tuple[list[dict], int]:
         """
-        Get articles from the database with optional filters and pagination.
+        Get articles from the database with SQL-side filters and pagination.
 
         Args:
             article_id: Specific article ID to retrieve.
             date_from: Start date (YYYY-MM-DD) for filtering.
             date_to: End date (YYYY-MM-DD) for filtering.
+            search: Case-insensitive substring on title, analysis or content.
+            sources: Restrict to these sources (IN list).
+            tag: Substring matched against the stored tags_json.
+            severity: critical / high / medium / low.
             limit: Maximum number of articles to return.
             offset: Number of articles to skip.
+            trending_recent_hours: Together with trending_min_articles, articles
+                belonging to a trending topic are ordered by that topic's latest
+                article date. This is the ordering the alert list has always used,
+                applied in SQL so it holds across pages instead of per page.
+            trending_min_articles: Minimum articles for a topic to be trending.
 
         Returns:
-            A tuple containing a list of article dicts and the total count of matching articles.
+            (articles, total_count): total_count is the exact number of rows
+            matching the filters, and limit/offset page over that same set —
+            pagination is applied once, here, and the caller must not slice again.
         """
+        from datetime import timedelta, timezone
+
+        where_sql, filters = self._article_where(
+            article_id=article_id, date_from=date_from, date_to=date_to,
+            search=search, sources=sources, tag=tag, severity=severity,
+        )
+
         try:
             with self._get_connection() as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
 
-                where_clauses = []
-                params = []
-
-                if article_id is not None:
-                    where_clauses.append("id = ?")
-                    params.append(article_id)
-                if date_from:
-                    where_clauses.append("date >= ?")
-                    params.append(date_from)
-                if date_to:
-                    where_clauses.append("date <= ?")
-                    params.append(date_to)
-
-                where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
-
-                # Get total count first
-                count_query = f"SELECT COUNT(*) FROM articles {where_sql}"
-                cursor.execute(count_query, params)
+                # Exact count of the filtered set. No topic join: an article is
+                # one row whatever topic it is clustered into.
+                cursor.execute(f"SELECT COUNT(*) FROM articles a {where_sql}", filters)
                 total_count = cursor.fetchone()[0]
 
-                # Get paginated articles
-                article_query = f"SELECT * FROM articles {where_sql} ORDER BY created_at DESC"
+                query_params = list(filters)
+                if trending_recent_hours is not None and trending_min_articles is not None:
+                    # articles.created_at is stored in UTC (CURRENT_TIMESTAMP)
+                    limit_date = (datetime.now(timezone.utc)
+                                  - timedelta(hours=trending_recent_hours)
+                                  ).strftime("%Y-%m-%d %H:%M:%S")
+                    article_query = f"""
+                        WITH recent_topics AS (
+                            SELECT at.topic_id AS topic_id
+                            FROM article_topics at
+                            JOIN articles art ON art.id = at.article_id
+                            GROUP BY at.topic_id
+                            HAVING COUNT(DISTINCT at.article_id) >= ?
+                               AND MAX(art.created_at) >= ?
+                        ),
+                        topic_sort AS (
+                            SELECT at.article_id AS article_id,
+                                   MAX(t.latest_article_date) AS topic_latest
+                            FROM article_topics at
+                            JOIN topics t ON t.id = at.topic_id
+                            JOIN recent_topics rt ON rt.topic_id = at.topic_id
+                            GROUP BY at.article_id
+                        )
+                        SELECT a.* FROM articles a
+                        LEFT JOIN topic_sort ts ON ts.article_id = a.id
+                        {where_sql}
+                        ORDER BY COALESCE(ts.topic_latest, a.date) DESC,
+                                 a.date DESC, a.id DESC
+                    """
+                    query_params = [trending_min_articles, limit_date] + filters
+                else:
+                    article_query = (
+                        f"SELECT a.* FROM articles a {where_sql} "
+                        "ORDER BY a.created_at DESC, a.id DESC"
+                    )
+
                 if limit is not None:
-                    article_query += f" LIMIT ?"
-                    params.append(limit)
+                    article_query += " LIMIT ?"
+                    query_params.append(limit)
                 if offset is not None:
-                    article_query += f" OFFSET ?"
-                    params.append(offset)
-                
-                cursor.execute(article_query, params)
+                    article_query += " OFFSET ?"
+                    query_params.append(offset)
+
+                cursor.execute(article_query, query_params)
                 articles = [dict(row) for row in cursor.fetchall()]
-            
+
             logger.debug(f"Retrieved {len(articles)} articles (total: {total_count}) with filters.")
             return articles, total_count
         except sqlite3.Error as e:
             logger.error(f"Error retrieving articles with filters: {e}")
             return [], 0
+
+    def count_articles(self, date_from: Optional[str] = None,
+                       date_to: Optional[str] = None,
+                       search: Optional[str] = None,
+                       sources: Optional[list] = None,
+                       tag: Optional[str] = None,
+                       severity: Optional[str] = None) -> int:
+        """Number of articles matching the filters, without reading them."""
+        where_sql, params = self._article_where(
+            date_from=date_from, date_to=date_to, search=search,
+            sources=sources, tag=tag, severity=severity,
+        )
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(f"SELECT COUNT(*) FROM articles a {where_sql}", params)
+                return cursor.fetchone()[0]
+        except sqlite3.Error as e:
+            logger.error(f"Error counting articles: {e}")
+            return 0
+
+    def get_topic_siblings(self, article_id: int, min_articles: int = 2,
+                           retention_hours: int = 72) -> list:
+        """Other articles sharing a trending topic with this one (detail panel),
+        with the same trending rules as the list: enough articles in the topic
+        and at least one recent one. Targeted query, unlike the full map."""
+        from datetime import timedelta, timezone
+
+        limit_date = (datetime.now(timezone.utc)
+                      - timedelta(hours=retention_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute(
+                    """WITH my_topics AS (
+                           SELECT topic_id FROM article_topics WHERE article_id = :aid
+                       ),
+                       qualified AS (
+                           SELECT at.topic_id AS topic_id
+                           FROM article_topics at
+                           JOIN articles art ON art.id = at.article_id
+                           WHERE at.topic_id IN (SELECT topic_id FROM my_topics)
+                           GROUP BY at.topic_id
+                           HAVING COUNT(DISTINCT at.article_id) >= :min_articles
+                              AND MAX(art.created_at) >= :limit_date
+                       )
+                       SELECT a.id, a.source, a.title, a.link, a.date
+                       FROM article_topics at
+                       JOIN articles a ON a.id = at.article_id
+                       WHERE at.topic_id IN (SELECT topic_id FROM qualified)
+                         AND at.article_id != :aid
+                       ORDER BY a.date DESC, a.id DESC""",
+                    {"aid": article_id, "min_articles": min_articles, "limit_date": limit_date},
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        except sqlite3.Error as e:
+            logger.error(f"Error fetching topic siblings for article {article_id}: {e}")
+            return []
+
+    def get_severity_counts(self, date_from: Optional[str] = None,
+                            date_to: Optional[str] = None,
+                            search: Optional[str] = None,
+                            sources: Optional[list] = None,
+                            tag: Optional[str] = None) -> dict:
+        """Severity -> count, straight from SQL. Feeds the filter badges and the
+        dashboard distribution without shipping articles to the browser. The
+        counts honour every active filter except severity itself, so switching
+        severity shows stable numbers instead of the current page's contents."""
+        where_sql, params = self._article_where(
+            date_from=date_from, date_to=date_to, search=search, sources=sources, tag=tag,
+        )
+        joiner = " AND " if where_sql else " WHERE "
+        where_sql = f"{where_sql}{joiner}a.severity IS NOT NULL"
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"SELECT a.severity, COUNT(*) FROM articles a {where_sql} "
+                    "GROUP BY a.severity",
+                    params,
+                )
+                return {row[0]: row[1] for row in cursor.fetchall()}
+        except sqlite3.Error as e:
+            logger.error(f"Error counting severities: {e}")
+            return {}
+
+    def get_recent_article_tags(self, date_from: Optional[str] = None,
+                                date_to: Optional[str] = None,
+                                limit: int = 1000) -> list:
+        """Stored tags of recent articles, read from tags_json only (no AI
+        fallback), for the trending-tags widget over the whole window instead of
+        over one page."""
+        articles, _ = self.get_articles(date_from=date_from, date_to=date_to, limit=limit)
+        result = []
+        for article in articles:
+            raw = article.get("tags_json")
+            tags = []
+            if raw:
+                try:
+                    tags = json.loads(raw)
+                except (TypeError, ValueError):
+                    tags = []
+            if not isinstance(tags, list):
+                tags = []
+            result.append({"id": article.get("id"), "date": article.get("date", ""), "tags": tags})
+        return result
+
+    def set_article_severity(self, article_id: int, severity: str) -> bool:
+        """Store a severity computed elsewhere (lazy fill for legacy rows)."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("UPDATE articles SET severity = ? WHERE id = ?",
+                               ((severity or "").lower() or None, article_id))
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"Error setting severity for article {article_id}: {e}")
+            return False
+
+    def get_source_counts(self) -> dict:
+        """Source -> article count (replaces the Python grouping over the whole table)."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT source, COUNT(*) FROM articles GROUP BY source "
+                    "ORDER BY COUNT(*) DESC, source ASC"
+                )
+                return {row[0]: row[1] for row in cursor.fetchall()}
+        except sqlite3.Error as e:
+            logger.error(f"Error counting articles by source: {e}")
+            return {}
+
+    def get_daily_counts(self, max_days: int = 120) -> dict:
+        """Date -> article count, most recent `max_days` publication dates only."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT date, COUNT(*) FROM articles GROUP BY date "
+                    "ORDER BY date DESC LIMIT ?",
+                    (max_days,),
+                )
+                rows = cursor.fetchall()
+            return {row[0]: row[1] for row in reversed(rows)}
+        except sqlite3.Error as e:
+            logger.error(f"Error counting articles by date: {e}")
+            return {}
+
+    def get_article_totals(self, today: Optional[str] = None,
+                           week_start: Optional[str] = None) -> dict:
+        """Headline counters in a single pass: total, today, week, processed.
+        Also carries the critical/high counts the dashboard KPI row needs."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    """SELECT COUNT(*),
+                              SUM(CASE WHEN date = ? THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN date >= ? THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN processed_for_daily = 0 THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END)
+                       FROM articles""",
+                    (today or "", week_start or ""),
+                )
+                row = cursor.fetchone()
+            total = row[0] or 0
+            return {
+                "total_articles": total,
+                "articles_today": row[1] or 0,
+                "articles_this_week": row[2] or 0,
+                "unprocessed_articles": row[3] or 0,
+                "processed_articles": total - (row[3] or 0),
+                "critical_articles": row[4] or 0,
+                "high_articles": row[5] or 0,
+            }
+        except sqlite3.Error as e:
+            logger.error(f"Error aggregating article totals: {e}")
+            return {
+                "total_articles": 0, "articles_today": 0, "articles_this_week": 0,
+                "processed_articles": 0, "unprocessed_articles": 0,
+                "critical_articles": 0, "high_articles": 0,
+            }
+
+    def get_latest_unprocessed_date(self) -> Optional[str]:
+        """Publication date of the newest article still waiting for the daily
+        synthesis — replaces loading every unprocessed row to read one field."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT date FROM articles WHERE processed_for_daily = 0 "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1"
+                )
+                row = cursor.fetchone()
+                return row[0] if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Error reading latest unprocessed article date: {e}")
+            return None
 
     def get_all_articles(self) -> list:
         """Get all articles from the database."""
@@ -682,8 +1089,11 @@ class Database:
                     "UPDATE articles SET analysis = ? WHERE id = ?",
                     (analysis, article_id)
                 )
+                updated = cursor.rowcount
+                if updated:
+                    self._sync_severity(cursor, article_id=article_id)
                 conn.commit()
-                return cursor.rowcount > 0
+                return updated > 0
         except sqlite3.Error as e:
             logger.error(f"Error updating analysis for article {article_id}: {e}")
             return False

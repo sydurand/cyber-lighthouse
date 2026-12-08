@@ -295,3 +295,151 @@ class TestDatabase:
 
 
 import os
+
+
+class TestArticleSeverityColumn:
+    """Severity is stored with the analysis so it can be filtered/paginated in SQL."""
+
+    @pytest.fixture
+    def db(self, mock_config):
+        with patch('database.Config', mock_config):
+            with patch('database.logger'):
+                yield Database(db_file=mock_config.DATABASE_FILE)
+
+    CRITICAL = "ALERT: Critical CVSS 9.8 actively exploited ransomware zero-day"
+    LOW = "ALERT: Low severity informational note, no impact reported"
+
+    def _severity_of(self, db, link):
+        with sqlite3.connect(db.db_file) as conn:
+            row = conn.execute(
+                "SELECT severity FROM articles WHERE link = ?", (link,)).fetchone()
+        return row[0] if row else None
+
+    def test_column_and_index_exist(self, db):
+        with sqlite3.connect(db.db_file) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(articles)")}
+            assert "severity" in cols
+            idx = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_articles_severity'")}
+            assert idx == {"idx_articles_severity"}
+
+    def test_analysis_write_fills_severity(self, db):
+        db.add_article("Src", "Title", "content " * 20, "https://x.test/1", "2026-11-01")
+        assert self._severity_of(db, "https://x.test/1") is None
+        db.set_article_analysis("https://x.test/1", self.CRITICAL)
+        assert self._severity_of(db, "https://x.test/1") == "critical"
+
+    def test_article_without_analysis_stays_null(self, db):
+        db.add_article("Src", "Title", "content " * 20, "https://x.test/2", "2026-11-02")
+        assert self._severity_of(db, "https://x.test/2") is None
+
+    def test_tag_change_resyncs_severity(self, db):
+        from export_utils import detect_severity_with_ai
+        db.add_article("Src", "Title", "content " * 20, "https://x.test/3", "2026-11-03")
+        db.set_article_analysis("https://x.test/3", self.LOW)
+        article_id = db.get_article_id_by_link("https://x.test/3")
+        db.set_article_tags(article_id, ["APT", "Supply chain attack", "Critical vulnerability"])
+        expected = detect_severity_with_ai(self.LOW, "Title",
+                                           ["APT", "Supply chain attack", "Critical vulnerability"])
+        assert self._severity_of(db, "https://x.test/3") == expected
+
+    def test_backfill_fills_legacy_rows_then_noops(self, db):
+        """Rows analysed before the column existed must be filled once, then the
+        migration must cost nothing on every later startup."""
+        for i in range(3):
+            db.add_article("Src", f"T{i}", "content " * 20, f"https://x.test/bf{i}", "2026-11-04")
+            db.set_article_analysis(f"https://x.test/bf{i}", self.CRITICAL)
+        with sqlite3.connect(db.db_file) as conn:
+            conn.execute("UPDATE articles SET severity = NULL WHERE link LIKE '%bf%'")
+            conn.commit()
+        assert all(self._severity_of(db, f"https://x.test/bf{i}") is None for i in range(3))
+
+        conn = sqlite3.connect(db.db_file)
+        filled = db._backfill_missing_severity(conn.cursor())
+        conn.commit()
+        conn.close()
+        assert filled == 3
+        assert all(self._severity_of(db, f"https://x.test/bf{i}") == "critical" for i in range(3))
+
+        conn = sqlite3.connect(db.db_file)
+        assert db._backfill_missing_severity(conn.cursor()) == 0
+        conn.close()
+
+    def test_reopening_the_database_does_not_lose_severity(self, db, mock_config):
+        db.add_article("Src", "Title", "content " * 20, "https://x.test/4", "2026-11-05")
+        db.set_article_analysis("https://x.test/4", self.CRITICAL)
+        reopened = Database(db_file=mock_config.DATABASE_FILE)  # runs the migration again
+        assert self._severity_of(reopened, "https://x.test/4") == "critical"
+
+
+class TestArticleQueries:
+    """SQL-side filters, counts and single-pass pagination."""
+
+    @pytest.fixture
+    def db(self, mock_config):
+        with patch('database.Config', mock_config):
+            with patch('database.logger'):
+                database = Database(db_file=mock_config.DATABASE_FILE)
+                for i in range(12):
+                    link = f"https://q.test/{i}"
+                    database.add_article(
+                        source=f"S{i % 2}",
+                        title=f"Ransomware report {i}" if i % 2 == 0 else f"Phishing report {i}",
+                        content="body " * 20,
+                        link=link,
+                        date=f"2026-11-{i + 1:02d}",
+                    )
+                    database.set_article_analysis(link, "ALERT: Critical CVSS 9.8 ransomware"
+                                                  if i % 4 == 0 else "ALERT: Low informational")
+                    database.set_article_tags(database.get_article_id_by_link(link),
+                                              ["Ransomware"] if i % 2 == 0 else ["Phishing"])
+                yield database
+
+    def test_pagination_pages_are_disjoint_and_total_stable(self, db):
+        p1, t1 = db.get_articles(limit=5, offset=0)
+        p2, t2 = db.get_articles(limit=5, offset=5)
+        p3, t3 = db.get_articles(limit=5, offset=10)
+        assert t1 == t2 == t3 == 12
+        assert (len(p1), len(p2), len(p3)) == (5, 5, 2)
+        ids = [a["id"] for a in p1 + p2 + p3]
+        assert len(set(ids)) == 12, "every article must appear exactly once across pages"
+
+    def test_filters(self, db):
+        assert db.get_articles(severity="critical")[1] == 3
+        assert db.get_articles(search="phishing")[1] == 6
+        assert db.get_articles(sources=["S1"])[1] == 6
+        assert db.get_articles(tag="Ransomware")[1] == 6
+        assert db.get_articles(date_from="2026-11-09")[1] == 4
+        assert db.get_articles(severity="critical", search="ransomware")[1] == 3
+
+    def test_like_wildcards_cannot_broaden_a_filter(self, db):
+        assert db.get_articles(search="%")[1] == 0
+        assert db.get_articles(tag="%")[1] == 0
+        assert db.get_articles(search="_")[1] == 0
+
+    def test_sql_quote_in_input_is_harmless(self, db):
+        articles, total = db.get_articles(search="'; DROP TABLE articles; --")
+        assert (articles, total) == ([], 0)
+        assert db.get_all_articles().__len__() == 12
+
+    def test_count_and_severity_helpers_agree_with_rows(self, db):
+        assert db.count_articles() == 12
+        assert db.count_articles(severity="critical") == 3
+        counts = db.get_severity_counts()
+        assert sum(counts.values()) == 12
+        # The helper takes no severity argument on purpose: badges must stay
+        # comparable while a severity filter is applied.
+        assert "severity" not in db.get_severity_counts.__code__.co_varnames
+        assert db.get_severity_counts(tag="Ransomware") == {"critical": 3, "low": 3}
+        assert sum(db.get_source_counts().values()) == 12
+        totals = db.get_article_totals(today="2026-11-01", week_start="2026-11-08")
+        assert totals["total_articles"] == 12
+        assert totals["articles_today"] == 1
+        assert totals["articles_this_week"] == 5
+        assert totals["critical_articles"] == 3
+
+    def test_recent_article_tags_read_the_stored_json(self, db):
+        rows = db.get_recent_article_tags(limit=12)
+        assert len(rows) == 12
+        assert all(r["tags"] for r in rows)
+        assert {"id", "date", "tags"} <= set(rows[0])

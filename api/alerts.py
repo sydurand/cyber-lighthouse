@@ -56,12 +56,22 @@ def get_alerts(
     deduplicate: bool = Query(False, description="Deduplicate similar alerts using AI"),
     date_from: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
     date_to: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+    severity: Optional[str] = Query(None, description="critical, high, medium or low"),
+    search: Optional[str] = Query(None, description="Substring in title, analysis or content"),
+    source: Optional[str] = Query(None, description="Comma-separated list of sources"),
+    tag: Optional[str] = Query(None, description="Substring matched against article tags"),
 ) -> AlertsListResponse:
     """
-    Get latest articles (real-time alerts).
+    Get latest articles (real-time alerts), filtered and paginated in SQL.
 
     Articles in trending topics (multiple articles on same topic) are sorted
     by the topic's latest article date and tagged with #Trending.
+
+    Filters, the trending ordering and the page window are all applied by the
+    database in a single pass: total_count is the real number of matching alerts
+    (it used to be the length of the current page) and page 2 returns the next
+    alerts instead of nothing (the query used to be paginated in SQL and then
+    sliced a second time in Python).
 
     Args:
         limit: Number of alerts to return (max 10000)
@@ -69,43 +79,39 @@ def get_alerts(
         deduplicate: If True, use AI to identify and deduplicate similar alerts
         date_from: Start date filter (YYYY-MM-DD)
         date_to: End date filter (YYYY-MM-DD)
+        severity: Keep only this severity (critical/high/medium/low)
+        search: Case-insensitive substring on title, analysis or content
+        source: Comma-separated list of sources to keep
+        tag: Substring matched against the article tags
 
     Returns:
         List of recent articles with their analysis and tags
     """
     try:
-        # Fetch articles with database-level filtering
-        all_articles_for_count, total_articles = db.get_articles(
-            date_from=date_from, 
-            date_to=date_to
-        )
-        # Fetch articles with database-level filtering and pagination
-        articles, _ = db.get_articles(
-            date_from=date_from, 
-            date_to=date_to, 
-            limit=limit, 
-            offset=offset
-        )
-        
-        # Build trending topic map
-        trending_articles, topic_latest_dates, topic_articles = _get_trending_topic_map()
+        sources = [s.strip() for s in source.split(",") if s.strip()] if source else None
+        retention_hours = int(Config.TOPIC_RETENTION_HOURS)
+        min_articles = Config.TRENDING_TOPIC_MIN_ARTICLES
 
-        # Sort using topic's latest_article_date for trending topics,
-        # otherwise use the article's own date
-        def sort_key(article):
-            article_id = article.get("id", 0)
-            topic_id = trending_articles.get(article_id)
-            if topic_id:
-                return topic_latest_dates.get(topic_id, "")
-            return article.get("date", "")
+        articles, total_count = db.get_articles(
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            sources=sources,
+            tag=tag,
+            severity=severity,
+            limit=limit,
+            offset=offset,
+            trending_recent_hours=retention_hours,
+            trending_min_articles=min_articles,
+        )
 
-        articles_sorted = sorted(articles, key=sort_key, reverse=True)
+        # Trending topic map: gives the #Trending marker and related sources
+        # (the ordering itself is done by SQL, see get_articles above)
+        trending_articles, _, topic_articles = _get_trending_topic_map()
 
         all_alerts = []
         filtered_count = 0
-        from utils import _tag_cache
-
-        for article in articles_sorted:
+        for article in articles:
             title = article.get("title", "")
             content = article.get("content", "")
 
@@ -117,7 +123,7 @@ def get_alerts(
                 display_analysis = f"[Pending analysis - {len(content)} chars of content available]"
 
             article_id = article.get("id", 0)
-            tags = get_article_tags_with_fallback(article_id, title, display_analysis, content)
+            tags = get_article_tags_with_fallback(article_id, title, display_analysis, content, db=db)
             
             # Add #Trending tag for articles in multi-article topics
             topic_id = trending_articles.get(article_id)
@@ -133,6 +139,14 @@ def get_alerts(
                     if s["id"] != article_id
                 ]
 
+            # Severity is stored with the analysis; derive and persist it for the
+            # legacy rows that predate the column so filters stop missing them.
+            alert_severity = article.get("severity")
+            if not alert_severity:
+                alert_severity = detect_severity_with_ai(display_analysis or "", title, tags)
+                if article.get("analysis"):
+                    db.set_article_severity(article_id, alert_severity)
+
             alert = AlertResponse(
                 id=article.get("id", 0),
                 source=article.get("source", "Unknown"),
@@ -141,7 +155,7 @@ def get_alerts(
                 date=article.get("date", ""),
                 analysis=display_analysis,
                 tags=tags,
-                severity=detect_severity_with_ai(display_analysis or "", title, tags),
+                severity=alert_severity,
                 topic_sources=topic_sources,
             )
             all_alerts.append(alert)
@@ -165,27 +179,36 @@ def get_alerts(
             primary_alert_ids = set(dedup_result["groups"].values())
             dedup_count = len(all_alerts) - len(primary_alert_ids)
             all_alerts = [a for a in all_alerts if a.id in primary_alert_ids]
+            if dedup_count:
+                total_count = max(total_count - dedup_count, len(all_alerts))
 
-        trending_tags = get_trending_tags([
-            {"id": a.id, "tags": a.tags, "date": a.date}
-            for a in all_alerts
-            if a.date and a.date >= _seven_days_ago_cutoff()
-        ])
-
-        paginated = all_alerts[offset : offset + limit]
+        # Trending tags and severity badges describe the whole filtered window,
+        # not the current page, so the numbers stay stable while paging and stay
+        # meaningful when a severity filter is already applied.
+        trending_tags = get_trending_tags(
+            db.get_recent_article_tags(date_from=_seven_days_ago_cutoff())
+        )
+        severity_counts = db.get_severity_counts(
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+            sources=sources,
+            tag=tag,
+        )
 
         filter_stats = FilterStats(
-            total_articles_in_db=total_articles,
-            articles_after_filter=len(all_alerts) + dedup_count,
+            total_articles_in_db=db.count_articles(date_from=date_from, date_to=date_to),
+            articles_after_filter=total_count + dedup_count,
             filtered_out=filtered_count,
             articles_after_dedup=len(all_alerts),
             duplicates_grouped=dedup_count,
             trending_tags=trending_tags,
+            severity_counts=severity_counts,
         )
 
         return AlertsListResponse(
-            alerts=paginated,
-            total_count=len(all_alerts),
+            alerts=all_alerts,
+            total_count=total_count,
             limit=limit,
             offset=offset,
             filter_stats=filter_stats,
@@ -198,7 +221,8 @@ def get_alerts(
 
 @router.get("/alerts/{alert_id}", response_model=AlertResponse)
 def get_alert(alert_id: int) -> AlertResponse:
-    """Get a single alert by ID."""
+    """Get a single alert by ID, with the related sources of its trending topic
+    so the dashboard detail panel needs one request instead of two."""
     try:
         articles, _ = db.get_articles(article_id=alert_id)
         article = articles[0] if articles else None
@@ -213,7 +237,19 @@ def get_alert(alert_id: int) -> AlertResponse:
         if not display_analysis:
             display_analysis = f"[Pending analysis - {len(content)} chars of content available]"
 
-        tags = get_article_tags_with_fallback(article.get("id", 0), title, display_analysis, content)
+        tags = get_article_tags_with_fallback(article.get("id", 0), title, display_analysis, content, db=db)
+
+        alert_severity = article.get("severity")
+        if not alert_severity:
+            alert_severity = detect_severity_with_ai(display_analysis or "", title, tags)
+            if article.get("analysis"):
+                db.set_article_severity(article.get("id", 0), alert_severity)
+
+        topic_sources = db.get_topic_siblings(
+            article.get("id", 0),
+            min_articles=Config.TRENDING_TOPIC_MIN_ARTICLES,
+            retention_hours=int(Config.TOPIC_RETENTION_HOURS),
+        )
 
         return AlertResponse(
             id=article.get("id", 0),
@@ -223,7 +259,8 @@ def get_alert(alert_id: int) -> AlertResponse:
             date=article.get("date", ""),
             analysis=display_analysis,
             tags=tags,
-            severity=detect_severity_with_ai(display_analysis or "", title, tags),
+            severity=alert_severity,
+            topic_sources=topic_sources,
         )
     except HTTPException:
         raise
@@ -323,7 +360,7 @@ async def reanalyze_alert(alert_id: int) -> dict:
 
         # Extract new tags using the centralized function
         content = article.get("content", "")
-        new_tags = get_article_tags_with_fallback(alert_id, title, new_analysis, content, use_ai=True)
+        new_tags = get_article_tags_with_fallback(alert_id, title, new_analysis, content, use_ai=True, db=db)
 
         # Calculate new severity
         new_severity = detect_severity_with_ai(new_analysis, title, new_tags or [])

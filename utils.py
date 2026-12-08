@@ -603,23 +603,26 @@ INSTRUCTIONS:
         return fallback_tags
 
 
-def get_article_tags_with_fallback(article_id: int, title: str, analysis: str, content: str, use_ai: bool = False) -> list:
+def get_article_tags_with_fallback(article_id: int, title: str, analysis: str, content: str, use_ai: bool = False, db=None) -> list:
     """
     Retrieves tags for an article, with fallback to AI/keyword extraction and caching.
 
     Args:
-        article_id: The ID of the article.
-        title: The title of the article.
-        analysis: The AI-generated analysis of the article.
-        content: The full content of the article.
+        article_id: The ID of the article
+        title: The title of the article
+        analysis: The AI-generated analysis of the article
+        content: The full content of the article
         use_ai: If True, uses the LLM to extract tags. If False (default),
                 uses fast, local keyword-based regex matching to avoid blocking.
+        db: Existing Database instance. Callers must pass theirs: building one
+            here used to re-run the whole schema init + migrations per article.
 
     Returns:
         A list of tags for the article.
     """
-    from database import Database
-    db = Database()
+    if db is None:
+        from database import Database
+        db = Database()
     tags = db.get_article_tags(article_id)
 
     if tags:

@@ -4,7 +4,6 @@ import hashlib
 import io
 import time
 from datetime import datetime, timedelta
-from typing import Dict
 from fastapi import APIRouter, Query, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -65,26 +64,20 @@ def get_start_time_iso() -> str:
 
 @router.get("/stats", response_model=StatisticsResponse)
 def get_statistics() -> StatisticsResponse:
-    """Get statistics and metrics."""
+    """Get statistics and metrics.
+
+    Every figure is aggregated by SQL: this endpoint used to read the whole
+    articles table into Python to group it by source and by date, and the
+    dashboard polls it.
+    """
     try:
-        articles = db.get_unprocessed_articles()
-        all_articles = db.get_all_articles() if hasattr(db, 'get_all_articles') else articles
-
-        articles_by_date: Dict[str, int] = {}
-        for article in all_articles:
-            date = article.get("date", "unknown")
-            articles_by_date[date] = articles_by_date.get(date, 0) + 1
-
-        articles_by_source: Dict[str, int] = {}
-        for article in all_articles:
-            source = article.get("source", "Unknown")
-            articles_by_source[source] = articles_by_source.get(source, 0) + 1
-
         today = datetime.now().strftime("%Y-%m-%d")
         week_start = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
 
-        articles_today = sum(1 for a in all_articles if a.get("date", "") == today)
-        articles_this_week = sum(1 for a in all_articles if a.get("date", "") >= week_start)
+        totals = db.get_article_totals(today=today, week_start=week_start)
+        articles_by_source = db.get_source_counts()
+        # Most recent 120 publication dates (bounded, was: every row ever)
+        articles_by_date = db.get_daily_counts()
 
         cache_stats = cache.get_stats()
         total_cached = cache_stats.get("total_entries", 0)
@@ -97,17 +90,18 @@ def get_statistics() -> StatisticsResponse:
         cache_hit_rate = (total_cached / total_requests_estimate * 100) if total_requests_estimate > 0 else 0.0
 
         return StatisticsResponse(
-            total_articles=len(all_articles),
-            articles_today=articles_today,
-            articles_this_week=articles_this_week,
+            total_articles=totals["total_articles"],
+            articles_today=totals["articles_today"],
+            articles_this_week=totals["articles_this_week"],
             sources_count=len(articles_by_source),
             articles_by_source=articles_by_source,
             articles_by_date=articles_by_date,
-            processed_articles=sum(1 for a in all_articles if a.get("processed_for_daily", False)),
-            unprocessed_articles=len(articles),
+            processed_articles=totals["processed_articles"],
+            unprocessed_articles=totals["unprocessed_articles"],
             cache_hit_rate=round(cache_hit_rate, 1),
             api_calls_made=api_calls_recent,
             api_calls_saved=total_cached,
+            severity_counts=db.get_severity_counts(),
         )
 
     except Exception as e:
@@ -135,12 +129,8 @@ def get_system_status() -> SystemStatusResponse:
         if api_calls_remaining < 0:
             api_calls_remaining = 0
 
-        articles = db.get_unprocessed_articles()
-        last_update = datetime.now().isoformat()
-        if articles:
-            last_article_date = articles[0].get("date", "")
-            if last_article_date:
-                last_update = last_article_date
+        last_unprocessed = db.get_latest_unprocessed_date()
+        last_update = last_unprocessed or datetime.now().isoformat()
 
         return SystemStatusResponse(
             status="operational",
