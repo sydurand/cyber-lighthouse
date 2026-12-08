@@ -40,6 +40,74 @@
       </transition-group>
     </div>
 
+    <!-- Session-check splash -->
+    <div v-if="!authChecked" class="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950">
+      <i class="fas fa-circle-notch fa-spin text-4xl text-yellow-400"></i>
+    </div>
+
+    <!-- ==================== Login / forced password change ==================== -->
+    <div v-if="authChecked && (!currentUser || mustChangePassword)"
+         class="fixed inset-0 z-[90] flex items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 px-4">
+      <div class="w-full max-w-md">
+        <div class="text-center mb-8">
+          <img src="/static/logo.png" alt="CyberLighthouse Logo" class="h-20 mx-auto mb-4" />
+          <h1 class="text-2xl font-bold bg-gradient-to-r from-yellow-400 to-yellow-500 bg-clip-text text-transparent">CyberLighthouse</h1>
+          <p v-if="!mustChangePassword" class="text-slate-400 text-sm mt-1">Sign in to access the threat intelligence dashboard</p>
+          <p v-else class="text-amber-400 text-sm mt-1"><i class="fas fa-key mr-1"></i>Password change required on first login</p>
+        </div>
+
+        <div class="bg-slate-800/70 border border-slate-700 rounded-xl shadow-2xl p-6 space-y-4">
+          <!-- Step 1: credentials -->
+          <template v-if="!mustChangePassword">
+            <div>
+              <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Username</label>
+              <input v-model="loginForm.username" type="text" autocomplete="username" @keyup.enter="doLogin"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:border-blue-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Password</label>
+              <input v-model="loginForm.password" type="password" autocomplete="current-password" @keyup.enter="doLogin"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:border-blue-500" />
+            </div>
+            <button @click="doLogin" :disabled="loginLoading || !loginForm.username || !loginForm.password"
+                    class="w-full py-2.5 bg-gradient-to-r from-blue-600 to-blue-700 hover:from-blue-700 hover:to-blue-800 disabled:opacity-50 text-white rounded-lg font-semibold transition-all">
+              <i :class="['fas mr-2', loginLoading ? 'fa-circle-notch fa-spin' : 'fa-right-to-bracket']"></i>
+              {{ loginLoading ? 'Signing in…' : 'Sign in' }}
+            </button>
+          </template>
+
+          <!-- Step 2: forced password change (current password = the one just typed) -->
+          <template v-else>
+            <div>
+              <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">New password</label>
+              <input v-model="forcePwdForm.new_password" type="password" autocomplete="new-password"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:border-blue-500" />
+              <p class="text-xs text-slate-500 mt-1">Minimum 8 characters</p>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Confirm new password</label>
+              <input v-model="forcePwdForm.confirm" type="password" autocomplete="new-password" @keyup.enter="doForcePasswordChange"
+                     class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2.5 text-white focus:outline-none focus:border-blue-500" />
+            </div>
+            <button @click="doForcePasswordChange" :disabled="loginLoading || !forcePwdForm.new_password || forcePwdForm.new_password.length < 8 || forcePwdForm.new_password !== forcePwdForm.confirm"
+                    class="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-700 hover:to-emerald-800 disabled:opacity-50 text-white rounded-lg font-semibold transition-all">
+              <i :class="['fas mr-2', loginLoading ? 'fa-circle-notch fa-spin' : 'fa-check']"></i>
+              Change password &amp; continue
+            </button>
+            <button @click="doLogout" class="w-full py-2 text-slate-400 hover:text-white text-sm transition-colors">
+              <i class="fas fa-arrow-left mr-1"></i> Back to sign in
+            </button>
+          </template>
+
+          <p v-if="loginError" class="text-sm text-red-400 text-center bg-red-500/10 border border-red-500/30 rounded-lg p-2">
+            <i class="fas fa-exclamation-circle mr-1"></i>{{ loginError }}
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== Dashboard (authenticated) ==================== -->
+    <template v-if="currentUser">
     <!-- Navigation -->
     <nav class="sticky top-0 z-40 bg-gradient-to-r from-slate-950 to-slate-900 border-b border-slate-700 backdrop-blur-md bg-opacity-90">
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -88,10 +156,28 @@
               <i class="fas fa-archive"></i> History
             </button>
 
-            <button @click="currentTab = 'settings'"
+            <button v-if="isAdmin" @click="currentTab = 'settings'"
                     :class="['px-4 py-2 rounded-lg transition-all duration-200 flex items-center gap-2',
                              currentTab === 'settings' ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30' : 'text-slate-300 hover:bg-slate-700/50']">
               <i class="fas fa-cog"></i> Settings
+            </button>
+
+            <button v-if="isAdmin" @click="currentTab = 'users'; loadUsers()"
+                    :class="['px-4 py-2 rounded-lg transition-all duration-200 flex items-center gap-2',
+                             currentTab === 'users' ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30' : 'text-slate-300 hover:bg-slate-700/50']">
+              <i class="fas fa-users"></i> Users
+            </button>
+
+            <button v-if="isAdmin" @click="currentTab = 'apikeys'; loadApiKeys()"
+                    :class="['px-4 py-2 rounded-lg transition-all duration-200 flex items-center gap-2',
+                             currentTab === 'apikeys' ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30' : 'text-slate-300 hover:bg-slate-700/50']">
+              <i class="fas fa-key"></i> API Keys
+            </button>
+
+            <button @click="currentTab = 'profile'; showUserMenu = false"
+                    :class="['px-4 py-2 rounded-lg transition-all duration-200 flex items-center gap-2',
+                             currentTab === 'profile' ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/30' : 'text-slate-300 hover:bg-slate-700/50']">
+              <i class="fas fa-user"></i> Profile
             </button>
           </div>
 
@@ -124,6 +210,30 @@
               <i class="fas fa-sync-alt" :class="{ 'animate-spin': isLoading }"></i>
               <span class="hidden sm:inline">Refresh</span>
             </button>
+
+            <!-- User menu -->
+            <div class="relative user-menu-container">
+              <button @click="showUserMenu = !showUserMenu"
+                      class="flex items-center gap-2 px-3 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors">
+                <span class="w-7 h-7 rounded-full bg-gradient-to-br from-yellow-400 to-orange-500 text-slate-900 flex items-center justify-center text-sm font-bold">
+                  {{ (currentUser.display_name || currentUser.username || '?').charAt(0).toUpperCase() }}
+                </span>
+                <span class="hidden sm:block text-sm text-slate-200 max-w-28 truncate">{{ currentUser.display_name || currentUser.username }}</span>
+                <span class="hidden lg:inline text-xs px-2 py-0.5 rounded-full"
+                      :class="currentUser.role === 'admin' ? 'bg-purple-500/20 text-purple-300' : 'bg-slate-600/40 text-slate-300'">{{ currentUser.role }}</span>
+                <i class="fas fa-chevron-down text-xs text-slate-400"></i>
+              </button>
+              <div v-if="showUserMenu" class="absolute right-0 mt-2 w-48 bg-slate-800 border border-slate-700 rounded-lg shadow-xl z-50">
+                <div class="py-2">
+                  <button @click="currentTab = 'profile'; showUserMenu = false" class="w-full text-left px-4 py-2 text-sm hover:bg-slate-700 transition-colors">
+                    <i class="fas fa-user mr-2 text-blue-400"></i>My Profile
+                  </button>
+                  <button @click="showUserMenu = false; doLogout()" class="w-full text-left px-4 py-2 text-sm text-red-300 hover:bg-slate-700 transition-colors">
+                    <i class="fas fa-sign-out-alt mr-2"></i>Sign out
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -146,9 +256,24 @@
                     :class="['px-4 py-2 rounded-lg text-left', currentTab === 'articles' ? 'bg-blue-600' : 'hover:bg-slate-700']">
               <i class="fas fa-archive mr-2"></i>History
             </button>
-            <button @click="currentTab = 'settings'; showMobileMenu = false"
+            <button v-if="isAdmin" @click="currentTab = 'settings'; showMobileMenu = false"
                     :class="['px-4 py-2 rounded-lg text-left', currentTab === 'settings' ? 'bg-blue-600' : 'hover:bg-slate-700']">
               <i class="fas fa-cog mr-2"></i>Settings
+            </button>
+            <button v-if="isAdmin" @click="currentTab = 'users'; showMobileMenu = false; loadUsers()"
+                    :class="['px-4 py-2 rounded-lg text-left', currentTab === 'users' ? 'bg-blue-600' : 'hover:bg-slate-700']">
+              <i class="fas fa-users mr-2"></i>Users
+            </button>
+            <button v-if="isAdmin" @click="currentTab = 'apikeys'; showMobileMenu = false; loadApiKeys()"
+                    :class="['px-4 py-2 rounded-lg text-left', currentTab === 'apikeys' ? 'bg-blue-600' : 'hover:bg-slate-700']">
+              <i class="fas fa-key mr-2"></i>API Keys
+            </button>
+            <button @click="currentTab = 'profile'; showMobileMenu = false"
+                    :class="['px-4 py-2 rounded-lg text-left', currentTab === 'profile' ? 'bg-blue-600' : 'hover:bg-slate-700']">
+              <i class="fas fa-user mr-2"></i>Profile
+            </button>
+            <button @click="showMobileMenu = false; doLogout()" class="px-4 py-2 rounded-lg text-left text-red-300 hover:bg-slate-700">
+              <i class="fas fa-sign-out-alt mr-2"></i>Sign out
             </button>
           </div>
         </div>
@@ -964,13 +1089,345 @@
               </p>
             </div>
           </div>
+
+          <!-- PROFILE TAB -->
+          <div v-show="currentTab === 'profile'" class="space-y-4">
+            <h2 class="text-2xl font-bold text-white"><i class="fas fa-user mr-2"></i>My Profile</h2>
+
+            <div v-if="!currentUser.id" class="bg-slate-800/50 border border-slate-700 rounded-xl p-6 text-slate-300">
+              <i class="fas fa-key mr-2 text-yellow-400"></i>
+              You are connected with a machine API key — there is no user profile attached to it.
+            </div>
+
+            <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <!-- Identity -->
+              <div class="bg-gradient-to-br from-slate-800 to-slate-900 rounded-xl border border-slate-700 shadow-lg p-6 space-y-4">
+                <h3 class="text-lg font-bold text-white"><i class="fas fa-id-card mr-2"></i>Identity</h3>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Username</label>
+                  <input :value="currentUser.username" type="text" disabled
+                         class="w-full bg-slate-900/50 border border-slate-700 rounded-lg px-3 py-2 text-slate-500 cursor-not-allowed" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Display name</label>
+                  <input v-model="profileForm.display_name" type="text"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Email (optional, informational)</label>
+                  <input v-model="profileForm.email" type="email" placeholder="you@example.com"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div class="flex items-center justify-between">
+                  <button @click="saveProfile" :disabled="profileSaving"
+                          class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-sm transition-colors">
+                    <i class="fas fa-check mr-1"></i>Save
+                  </button>
+                  <span class="text-xs text-slate-500">
+                    Role: <b class="text-slate-300">{{ currentUser.role }}</b>
+                    · Last login: {{ currentUser.last_login || '—' }}
+                  </span>
+                </div>
+              </div>
+
+              <!-- Password -->
+              <div class="bg-gradient-to-br from-slate-800 to-slate-900 rounded-xl border border-slate-700 shadow-lg p-6 space-y-4">
+                <h3 class="text-lg font-bold text-white"><i class="fas fa-lock mr-2"></i>Change password</h3>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Current password</label>
+                  <input v-model="pwdForm.current_password" type="password" autocomplete="current-password"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">New password</label>
+                  <input v-model="pwdForm.new_password" type="password" autocomplete="new-password"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                  <p class="text-xs text-slate-500 mt-1">Minimum 8 characters</p>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Confirm new password</label>
+                  <input v-model="pwdForm.confirm" type="password" autocomplete="new-password"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <button @click="doChangePassword"
+                        :disabled="profileSaving || !pwdForm.current_password || !pwdForm.new_password || pwdForm.new_password !== pwdForm.confirm"
+                        class="w-full py-2.5 bg-gradient-to-r from-emerald-600 to-emerald-700 hover:from-emerald-700 hover:to-emerald-800 disabled:opacity-50 text-white rounded-lg font-semibold transition-all">
+                  <i :class="['fas mr-2', profileSaving ? 'fa-circle-notch fa-spin' : 'fa-shield-halved']"></i>Change password
+                </button>
+                <p class="text-xs text-slate-500">
+                  <i class="fas fa-info-circle mr-1"></i>
+                  Changing the password revokes all your other active sessions.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <!-- USERS TAB (admin only) -->
+          <div v-if="isAdmin" v-show="currentTab === 'users'" class="space-y-4">
+            <div class="flex justify-between items-center">
+              <h2 class="text-2xl font-bold text-white"><i class="fas fa-users mr-2"></i>Users</h2>
+              <button @click="showAddUserForm = !showAddUserForm"
+                      class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm transition-colors">
+                <i class="fas fa-user-plus mr-1"></i> Add User
+              </button>
+            </div>
+
+            <!-- Add user form -->
+            <div v-if="showAddUserForm" class="bg-slate-800/50 border border-slate-700 rounded-lg p-4 space-y-3">
+              <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Username *</label>
+                  <input v-model="newUser.username" type="text" placeholder="jdoe"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Display name</label>
+                  <input v-model="newUser.display_name" type="text" placeholder="Jane Doe"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Email</label>
+                  <input v-model="newUser.email" type="email" placeholder="optional"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Password (empty = generated)</label>
+                  <input v-model="newUser.password" type="password" autocomplete="new-password" placeholder="min 8 chars or leave empty"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Role</label>
+                  <select v-model="newUser.role"
+                          class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500">
+                    <option value="user">user</option>
+                    <option value="admin">admin</option>
+                  </select>
+                </div>
+              </div>
+              <div class="flex gap-2">
+                <button @click="createUser" :disabled="!newUser.username"
+                        class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-sm">
+                  <i class="fas fa-check mr-1"></i>Create
+                </button>
+                <button @click="showAddUserForm = false; newUser = {username:'', password:'', role:'user', email:'', display_name:''}"
+                        class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-sm">Cancel</button>
+              </div>
+            </div>
+
+            <!-- Users table -->
+            <div class="bg-gradient-to-br from-slate-800 to-slate-900 rounded-xl border border-slate-700 shadow-lg overflow-x-auto">
+              <table class="min-w-full text-sm">
+                <thead class="text-slate-400 text-xs uppercase bg-slate-900/50">
+                  <tr>
+                    <th class="px-4 py-3 text-left">User</th>
+                    <th class="px-4 py-3 text-left">Email</th>
+                    <th class="px-4 py-3 text-left">Role</th>
+                    <th class="px-4 py-3 text-left">Status</th>
+                    <th class="px-4 py-3 text-left">Last login</th>
+                    <th class="px-4 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-700/50">
+                  <tr v-for="u in users" :key="u.id" class="text-slate-200 hover:bg-slate-800/40">
+                    <td class="px-4 py-3">
+                      <div class="font-medium text-white">{{ u.display_name || u.username }}</div>
+                      <div class="text-xs text-slate-500">@{{ u.username }}
+                        <span v-if="u.must_change_password" class="ml-1 px-1.5 py-0.5 bg-amber-500/20 text-amber-300 rounded text-xs">pwd change pending</span>
+                      </div>
+                    </td>
+                    <td class="px-4 py-3 text-slate-400">{{ u.email || '—' }}</td>
+                    <td class="px-4 py-3">
+                      <select :value="u.role" @change="changeUserRole(u, $event.target.value)"
+                              class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-xs focus:outline-none">
+                        <option value="user">user</option>
+                        <option value="admin">admin</option>
+                      </select>
+                    </td>
+                    <td class="px-4 py-3">
+                      <span :class="['px-2 py-0.5 rounded-full text-xs', u.is_active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300']">
+                        {{ u.is_active ? 'Active' : 'Disabled' }}
+                      </span>
+                    </td>
+                    <td class="px-4 py-3 text-slate-400 text-xs">{{ u.last_login || 'never' }}</td>
+                    <td class="px-4 py-3">
+                      <div class="flex justify-end gap-1">
+                        <button @click="resetUserPassword(u)" title="Reset password"
+                                class="px-2 py-1 bg-slate-700 text-slate-300 rounded text-xs hover:bg-slate-600">
+                          <i class="fas fa-key"></i>
+                        </button>
+                        <button @click="toggleUserActive(u)" :disabled="u.id === currentUser.id"
+                                :title="u.is_active ? 'Deactivate' : 'Activate'"
+                                class="px-2 py-1 rounded text-xs"
+                                :class="u.is_active ? 'bg-yellow-500/20 text-yellow-300 hover:bg-yellow-500/30' : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'">
+                          <i :class="['fas', u.is_active ? 'fa-user-slash' : 'fa-user-check']"></i>
+                        </button>
+                        <button @click="removeUser(u)" :disabled="u.id === currentUser.id" title="Delete user"
+                                class="px-2 py-1 bg-red-500/20 text-red-300 rounded text-xs hover:bg-red-500/30 disabled:opacity-40">
+                          <i class="fas fa-trash"></i>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p class="text-xs text-slate-500">
+              <i class="fas fa-info-circle mr-1"></i>
+              The last active admin can never be demoted, deactivated or deleted. Resetting a password revokes that user's sessions.
+            </p>
+          </div>
+
+          <!-- API KEYS TAB (admin only) -->
+          <div v-if="isAdmin" v-show="currentTab === 'apikeys'" class="space-y-4">
+            <div class="flex justify-between items-center">
+              <h2 class="text-2xl font-bold text-white"><i class="fas fa-key mr-2"></i>API Keys</h2>
+              <button @click="showAddKeyForm = !showAddKeyForm"
+                      class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-sm transition-colors">
+                <i class="fas fa-plus mr-1"></i> Generate Key
+              </button>
+            </div>
+
+            <div v-if="envKeyEnabled" class="bg-blue-500/10 border border-blue-500/30 rounded-lg px-4 py-3 text-sm text-blue-300">
+              <i class="fas fa-server mr-1"></i>
+              The legacy <code class="font-mono">API_KEY</code> environment variable is enabled: full access, managed outside this interface.
+            </div>
+
+            <!-- Create form -->
+            <div v-if="showAddKeyForm" class="bg-slate-800/50 border border-slate-700 rounded-lg p-4 space-y-3">
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Name *</label>
+                  <input v-model="newKey.name" type="text" placeholder="e.g. export-script"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Role</label>
+                  <select v-model="newKey.role"
+                          class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500">
+                    <option value="user">user — read &amp; standard ops</option>
+                    <option value="admin">admin — full access</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Expires in (days, empty = never)</label>
+                  <input v-model="newKey.expires_in_days" type="number" min="1" max="3650" placeholder="90"
+                         class="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500" />
+                </div>
+              </div>
+              <div class="flex gap-2">
+                <button @click="createApiKey" :disabled="!newKey.name"
+                        class="px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white rounded-lg text-sm">
+                  <i class="fas fa-key mr-1"></i>Generate
+                </button>
+                <button @click="showAddKeyForm = false; newKey = {name:'', role:'user', expires_in_days:''}"
+                        class="px-4 py-2 bg-slate-700 hover:bg-slate-600 text-white rounded-lg text-sm">Cancel</button>
+              </div>
+            </div>
+
+            <!-- Keys table -->
+            <div class="bg-gradient-to-br from-slate-800 to-slate-900 rounded-xl border border-slate-700 shadow-lg overflow-x-auto">
+              <table class="min-w-full text-sm">
+                <thead class="text-slate-400 text-xs uppercase bg-slate-900/50">
+                  <tr>
+                    <th class="px-4 py-3 text-left">Name</th>
+                    <th class="px-4 py-3 text-left">Key</th>
+                    <th class="px-4 py-3 text-left">Role</th>
+                    <th class="px-4 py-3 text-left">Created by</th>
+                    <th class="px-4 py-3 text-left">Last used</th>
+                    <th class="px-4 py-3 text-left">Expires</th>
+                    <th class="px-4 py-3 text-left">Status</th>
+                    <th class="px-4 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-700/50">
+                  <tr v-for="k in apiKeys" :key="k.id" class="text-slate-200 hover:bg-slate-800/40">
+                    <td class="px-4 py-3 font-medium text-white">{{ k.name }}</td>
+                    <td class="px-4 py-3 font-mono text-xs text-slate-400">{{ k.key_prefix }}</td>
+                    <td class="px-4 py-3">
+                      <span :class="['px-2 py-0.5 rounded-full text-xs', k.role === 'admin' ? 'bg-purple-500/20 text-purple-300' : 'bg-slate-600/40 text-slate-300']">{{ k.role }}</span>
+                    </td>
+                    <td class="px-4 py-3 text-slate-400 text-xs">{{ k.created_by_username || '—' }}</td>
+                    <td class="px-4 py-3 text-slate-400 text-xs">{{ k.last_used_at || 'never' }}</td>
+                    <td class="px-4 py-3 text-slate-400 text-xs">{{ k.expires_at || 'never' }}</td>
+                    <td class="px-4 py-3">
+                      <span :class="['px-2 py-0.5 rounded-full text-xs',
+                                     k.expired ? 'bg-red-500/20 text-red-300'
+                                     : k.is_active ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-600/40 text-slate-400']">
+                        {{ k.expired ? 'Expired' : k.is_active ? 'Active' : 'Disabled' }}
+                      </span>
+                    </td>
+                    <td class="px-4 py-3">
+                      <div class="flex justify-end gap-1">
+                        <button v-if="!k.expired" @click="toggleApiKey(k)"
+                                :title="k.is_active ? 'Disable' : 'Enable'"
+                                class="px-2 py-1 rounded text-xs"
+                                :class="k.is_active ? 'bg-yellow-500/20 text-yellow-300 hover:bg-yellow-500/30' : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'">
+                          <i :class="['fas', k.is_active ? 'fa-pause' : 'fa-play']"></i>
+                        </button>
+                        <button @click="removeApiKey(k)" title="Revoke (delete)"
+                                class="px-2 py-1 bg-red-500/20 text-red-300 rounded text-xs hover:bg-red-500/30">
+                          <i class="fas fa-trash"></i>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr v-if="apiKeys.length === 0">
+                    <td colspan="8" class="px-4 py-8 text-center text-slate-500">
+                      <i class="fas fa-key text-3xl mb-2 text-slate-600 block"></i>
+                      No API keys yet. Generate one for your scripts and integrations.
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
+      </div>
+    </div>
+    </template>
+
+    <!-- Modal: generated user credentials (shown once) -->
+    <div v-if="showCredsModal && generatedCreds" class="fixed inset-0 z-[97] flex items-center justify-center bg-black/70 px-4">
+      <div class="w-full max-w-md bg-slate-800 border border-slate-700 rounded-xl shadow-2xl p-6 space-y-4">
+        <h3 class="text-lg font-bold text-white"><i class="fas fa-user-check mr-2 text-emerald-400"></i>Generated credentials</h3>
+        <p class="text-sm text-slate-300">Username: <b class="text-white">{{ generatedCreds.username }}</b></p>
+        <div class="flex items-center gap-2">
+          <code class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-yellow-300 break-all font-mono text-sm">{{ generatedCreds.password }}</code>
+          <button @click="copyText(generatedCreds.password)" class="px-3 py-2 bg-slate-700 hover:bg-slate-600 rounded-lg text-sm">
+            <i class="fas fa-copy"></i>
+          </button>
+        </div>
+        <p class="text-xs text-amber-400">
+          <i class="fas fa-exclamation-triangle mr-1"></i>
+          Shown once — copy it now and pass it to the user. A password change is forced at first login.
+        </p>
+        <button @click="showCredsModal = false; generatedCreds = null"
+                class="w-full py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-semibold">Done</button>
+      </div>
+    </div>
+
+    <!-- Modal: API key secret (shown once) -->
+    <div v-if="showKeyModal && createdKey" class="fixed inset-0 z-[97] flex items-center justify-center bg-black/70 px-4">
+      <div class="w-full max-w-md bg-slate-800 border border-slate-700 rounded-xl shadow-2xl p-6 space-y-4">
+        <h3 class="text-lg font-bold text-white"><i class="fas fa-key mr-2 text-yellow-400"></i>API key created</h3>
+        <div class="flex items-center gap-2">
+          <code class="flex-1 bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-yellow-300 break-all font-mono text-sm">{{ createdKey }}</code>
+          <button @click="copyText(createdKey)" class="px-3 py-2 bg-slate-700 hover:bg-slate-600 rounded-lg text-sm">
+            <i class="fas fa-copy"></i>
+          </button>
+        </div>
+        <p class="text-xs text-amber-400">
+          <i class="fas fa-exclamation-triangle mr-1"></i>
+          This key is shown only once — store it now in your automation. Only its hash is kept server-side.
+        </p>
+        <button @click="showKeyModal = false; createdKey = null"
+                class="w-full py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm font-semibold">I saved my key</button>
       </div>
     </div>
   </div>
 
   <!-- Vue App Scripts -->
-  <script src="/static/js/api.js?v=3"></script>
-  <script src="/static/js/app.js?v=3"></script>
+  <script src="/static/js/api.js?v=4"></script>
+  <script src="/static/js/app.js?v=4"></script>
 </body>
 </html>

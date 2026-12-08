@@ -65,6 +65,36 @@ const app = createApp({
     const showAddFeedForm = ref(false);
     const newFeed = ref({ name: "", url: "" });
 
+    // Authentication state
+    const currentUser = ref(null);
+    const authChecked = ref(false);
+    const mustChangePassword = ref(false);
+    const showUserMenu = ref(false);
+    const loginForm = ref({ username: "", password: "" });
+    const loginError = ref("");
+    const loginLoading = ref(false);
+    const forcePwdForm = ref({ new_password: "", confirm: "" });
+
+    // Profile state
+    const profileForm = ref({ display_name: "", email: "" });
+    const pwdForm = ref({ current_password: "", new_password: "", confirm: "" });
+    const profileSaving = ref(false);
+
+    // Admin: users
+    const users = ref([]);
+    const showAddUserForm = ref(false);
+    const newUser = ref({ username: "", password: "", role: "user", email: "", display_name: "" });
+    const generatedCreds = ref(null); // {username, password}
+    const showCredsModal = ref(false);
+
+    // Admin: API keys
+    const apiKeys = ref([]);
+    const envKeyEnabled = ref(false);
+    const showAddKeyForm = ref(false);
+    const newKey = ref({ name: "", role: "user", expires_in_days: "" });
+    const createdKey = ref(null); // full secret, shown once
+    const showKeyModal = ref(false);
+
     // Charts
     let chartBySource = null;
     let chartByDate = null;
@@ -100,6 +130,8 @@ const app = createApp({
     };
 
     // Computed
+    const isAdmin = computed(() => currentUser.value && currentUser.value.role === "admin");
+
     const uniqueSources = computed(() => {
       const sources = new Set(allArticles.value.map((a) => a.source));
       return Array.from(sources).sort();
@@ -767,9 +799,277 @@ const app = createApp({
       }
     };
 
+    // ==================== Authentication & user management ====================
+
+    const enterDashboard = () => {
+      currentTab.value = "alerts";
+      refreshData();
+      fetchTaskStatus();
+      loadFeeds();
+      apiClient.getVersion().then((data) => {
+        appVersion.value = data.version || "";
+      }).catch(() => {});
+      if (isAdmin.value) {
+        loadUsers();
+        loadApiKeys();
+      }
+    };
+
+    const goLoginScreen = () => {
+      currentUser.value = null;
+      mustChangePassword.value = false;
+      showUserMenu.value = false;
+      loginForm.value = { username: "", password: "" };
+    };
+
+    const checkAuth = async () => {
+      try {
+        const data = await apiClient.getMe();
+        if (data.type === "session") {
+          currentUser.value = data.user;
+          mustChangePassword.value = !!data.must_change_password;
+          profileForm.value = {
+            display_name: data.user.display_name || "",
+            email: data.user.email || "",
+          };
+        } else {
+          // Machine access (X-API-Key via URL/localStorage): no user profile
+          currentUser.value = { id: null, username: data.name || "API key",
+                                display_name: data.name || "API key", role: data.role };
+        }
+      } catch (e) {
+        currentUser.value = null;
+      } finally {
+        authChecked.value = true;
+      }
+      if (currentUser.value && !mustChangePassword.value) {
+        enterDashboard();
+      }
+    };
+
+    const doLogin = async () => {
+      loginError.value = "";
+      loginLoading.value = true;
+      try {
+        const data = await apiClient.login(loginForm.value.username, loginForm.value.password);
+        currentUser.value = data.user;
+        mustChangePassword.value = !!data.must_change_password;
+        if (mustChangePassword.value) {
+          forcePwdForm.value = { new_password: "", confirm: "" };
+        } else {
+          loginForm.value = { username: "", password: "" };
+          enterDashboard();
+        }
+      } catch (e) {
+        loginError.value = e.message || "Login failed";
+      } finally {
+        loginLoading.value = false;
+      }
+    };
+
+    // Forced change right after login: current password is the one just typed
+    const doForcePasswordChange = async () => {
+      loginError.value = "";
+      if (forcePwdForm.value.new_password !== forcePwdForm.value.confirm) {
+        loginError.value = "Passwords do not match";
+        return;
+      }
+      loginLoading.value = true;
+      try {
+        const data = await apiClient.changePassword(
+          loginForm.value.password, forcePwdForm.value.new_password
+        );
+        currentUser.value = data.user;
+        mustChangePassword.value = false;
+        loginForm.value = { username: "", password: "" };
+        forcePwdForm.value = { new_password: "", confirm: "" };
+        profileForm.value = {
+          display_name: (data.user && data.user.display_name) || "",
+          email: (data.user && data.user.email) || "",
+        };
+        showToast("Password changed — welcome!", "success");
+        enterDashboard();
+      } catch (e) {
+        loginError.value = e.message || "Password change failed";
+      } finally {
+        loginLoading.value = false;
+      }
+    };
+
+    const doLogout = async () => {
+      try { await apiClient.logout(); } catch (e) { /* already invalid */ }
+      goLoginScreen();
+      showToast("Logged out", "info");
+    };
+
+    const saveProfile = async () => {
+      profileSaving.value = true;
+      try {
+        const data = await apiClient.updateProfile({
+          display_name: profileForm.value.display_name,
+          email: profileForm.value.email,
+        });
+        currentUser.value = data.user;
+        showToast("Profile updated", "success");
+      } catch (e) {
+        showToast(e.message, "error");
+      } finally {
+        profileSaving.value = false;
+      }
+    };
+
+    const doChangePassword = async () => {
+      if (pwdForm.value.new_password !== pwdForm.value.confirm) {
+        showToast("New passwords do not match", "error");
+        return;
+      }
+      profileSaving.value = true;
+      try {
+        const data = await apiClient.changePassword(
+          pwdForm.value.current_password, pwdForm.value.new_password
+        );
+        currentUser.value = data.user;
+        pwdForm.value = { current_password: "", new_password: "", confirm: "" };
+        showToast("Password changed — other sessions were revoked", "success");
+      } catch (e) {
+        showToast(e.message, "error");
+      } finally {
+        profileSaving.value = false;
+      }
+    };
+
+    // ----- Admin: users -----
+
+    const loadUsers = async () => {
+      try {
+        const data = await apiClient.listUsers();
+        users.value = data.users || [];
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const createUser = async () => {
+      try {
+        const payload = { username: newUser.value.username, role: newUser.value.role };
+        if (newUser.value.password) payload.password = newUser.value.password;
+        if (newUser.value.email) payload.email = newUser.value.email;
+        if (newUser.value.display_name) payload.display_name = newUser.value.display_name;
+        const data = await apiClient.createUser(payload);
+        if (data.password) {
+          generatedCreds.value = { username: payload.username, password: data.password };
+          showCredsModal.value = true;
+        }
+        showToast(`User '${payload.username}' created`, "success");
+        newUser.value = { username: "", password: "", role: "user", email: "", display_name: "" };
+        showAddUserForm.value = false;
+        loadUsers();
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const toggleUserActive = async (u) => {
+      try {
+        await apiClient.updateUser(u.id, { is_active: !u.is_active });
+        loadUsers();
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const changeUserRole = async (u, role) => {
+      try {
+        await apiClient.updateUser(u.id, { role });
+        showToast(`Role updated for '${u.username}'`, "success");
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+      loadUsers();
+    };
+
+    const resetUserPassword = async (u) => {
+      if (!confirm(`Reset password for '${u.username}'? Their sessions will be revoked.`)) return;
+      try {
+        const data = await apiClient.resetUserPassword(u.id);
+        generatedCreds.value = { username: u.username, password: data.password };
+        showCredsModal.value = true;
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const removeUser = async (u) => {
+      if (!confirm(`Delete user '${u.username}'? This cannot be undone.`)) return;
+      try {
+        await apiClient.deleteUser(u.id);
+        showToast("User deleted", "success");
+        loadUsers();
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    // ----- Admin: API keys -----
+
+    const loadApiKeys = async () => {
+      try {
+        const data = await apiClient.listApiKeys();
+        apiKeys.value = data.api_keys || [];
+        envKeyEnabled.value = !!data.env_key_enabled;
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const createApiKey = async () => {
+      try {
+        const payload = { name: newKey.value.name, role: newKey.value.role };
+        if (newKey.value.expires_in_days) payload.expires_in_days = parseInt(newKey.value.expires_in_days, 10);
+        const data = await apiClient.createApiKey(payload);
+        createdKey.value = data.key;
+        showKeyModal.value = true;
+        newKey.value = { name: "", role: "user", expires_in_days: "" };
+        showAddKeyForm.value = false;
+        loadApiKeys();
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const toggleApiKey = async (k) => {
+      try {
+        await apiClient.updateApiKey(k.id, { is_active: !k.is_active });
+        loadApiKeys();
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const removeApiKey = async (k) => {
+      if (!confirm(`Revoke API key '${k.name}'? Integrations using it stop immediately.`)) return;
+      try {
+        await apiClient.deleteApiKey(k.id);
+        showToast("API key revoked", "success");
+        loadApiKeys();
+      } catch (e) {
+        showToast(e.message, "error");
+      }
+    };
+
+    const copyText = async (text) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("Copied to clipboard", "success");
+      } catch (e) {
+        showToast("Copy failed — select the text manually", "warning");
+      }
+    };
+
     const autoRefresh = () => {
       setInterval(() => {
         if (document.hidden) return;
+        if (!currentUser.value || mustChangePassword.value) return; // logged out / forced change
         refreshData(true);
       }, 30000);
     };
@@ -987,18 +1287,32 @@ const app = createApp({
 
     // Lifecycle
     onMounted(() => {
-      refreshData();
-      fetchTaskStatus();
+      // Authentication first: the dashboard loads only for a logged-in user
+      checkAuth();
       autoRefresh();
-      loadFeeds();
 
-      // Fetch app version
-      apiClient.getVersion().then((data) => {
-        appVersion.value = data.version || "";
-      }).catch(() => {});
+      // Global auth events raised by the API client
+      window.addEventListener("clh:unauthorized", () => {
+        if (currentUser.value) {
+          goLoginScreen();
+          showToast("Session expired — please sign in", "warning");
+        }
+      });
+      window.addEventListener("clh:must-change-password", () => {
+        mustChangePassword.value = true;
+      });
 
-      // Poll task status every 60s
-      setInterval(() => fetchTaskStatus(), 60000);
+      // Close user menu when clicking outside
+      document.addEventListener("click", (e) => {
+        if (!e.target.closest(".user-menu-container")) {
+          showUserMenu.value = false;
+        }
+      });
+
+      // Poll task status every 60s (only while authenticated)
+      setInterval(() => {
+        if (currentUser.value && !mustChangePassword.value) fetchTaskStatus();
+      }, 60000);
 
       // Close source dropdown when clicking outside
       document.addEventListener("click", (e) => {
@@ -1099,6 +1413,49 @@ const app = createApp({
       isAlertExpanded,
       toggleAlertExpand,
       showToast,
+      // Authentication & user management
+      currentUser,
+      authChecked,
+      mustChangePassword,
+      showUserMenu,
+      loginForm,
+      loginError,
+      loginLoading,
+      forcePwdForm,
+      isAdmin,
+      doLogin,
+      doForcePasswordChange,
+      doLogout,
+      // Profile
+      profileForm,
+      pwdForm,
+      profileSaving,
+      saveProfile,
+      doChangePassword,
+      // Admin: users
+      users,
+      showAddUserForm,
+      newUser,
+      generatedCreds,
+      showCredsModal,
+      loadUsers,
+      createUser,
+      toggleUserActive,
+      changeUserRole,
+      resetUserPassword,
+      removeUser,
+      // Admin: API keys
+      apiKeys,
+      envKeyEnabled,
+      showAddKeyForm,
+      newKey,
+      createdKey,
+      showKeyModal,
+      loadApiKeys,
+      createApiKey,
+      toggleApiKey,
+      removeApiKey,
+      copyText,
     };
   },
 });

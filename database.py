@@ -251,6 +251,52 @@ class Database:
                 except Exception as e:
                     logger.warning(f"Migration seeding warning: {e}")
 
+                # Users table (dashboard authentication)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username TEXT NOT NULL UNIQUE,
+                        email TEXT,
+                        display_name TEXT,
+                        password_hash TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'user',
+                        is_active BOOLEAN NOT NULL DEFAULT 1,
+                        must_change_password BOOLEAN NOT NULL DEFAULT 0,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        last_login TIMESTAMP
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)")
+
+                # Sessions table (HttpOnly auth cookies; only the token HASH is stored)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        expires_at TIMESTAMP NOT NULL
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at)")
+
+                # API keys table (machine access, admin-managed; only the key HASH is stored)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS api_keys (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        key_hash TEXT NOT NULL UNIQUE,
+                        key_prefix TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'user',
+                        created_by INTEGER,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        last_used_at TIMESTAMP,
+                        expires_at TIMESTAMP,
+                        is_active BOOLEAN NOT NULL DEFAULT 1
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_api_keys_prefix ON api_keys(key_prefix)")
+
                 conn.commit()
             logger.debug(f"Database initialized: {self.db_file}")
         except sqlite3.Error as e:
@@ -1605,4 +1651,306 @@ class Database:
                 return cursor.rowcount > 0
         except sqlite3.Error as e:
             logger.error(f"Error deleting setting {key}: {e}")
+            return False
+
+    # ==================== Users Methods ====================
+
+    def create_user(self, username: str, password_hash: str, role: str = "user",
+                    email: str = None, display_name: str = None,
+                    must_change_password: bool = False) -> Optional[int]:
+        """Create a user. Returns the new user id, or None on conflict/error."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    """INSERT INTO users (username, email, display_name, password_hash,
+                                          role, must_change_password)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (username, email, display_name, password_hash, role,
+                     1 if must_change_password else 0)
+                )
+                conn.commit()
+                return cursor.lastrowid
+        except sqlite3.IntegrityError:
+            logger.warning(f"create_user: username already exists: {username}")
+            return None
+        except sqlite3.Error as e:
+            logger.error(f"Error creating user {username}: {e}")
+            return None
+
+    def get_user_by_username(self, username: str) -> Optional[dict]:
+        """Get a user by username (includes password_hash — for login only)."""
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT * FROM users WHERE username = ?", (username,)
+                ).fetchone()
+                return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Error getting user {username}: {e}")
+            return None
+
+    def get_user_by_id(self, user_id: int) -> Optional[dict]:
+        """Get a user by id (includes password_hash — never expose directly)."""
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT * FROM users WHERE id = ?", (user_id,)
+                ).fetchone()
+                return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Error getting user {user_id}: {e}")
+            return None
+
+    def list_users(self) -> list:
+        """List all users WITHOUT password_hash."""
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """SELECT id, username, email, display_name, role, is_active,
+                              must_change_password, created_at, last_login
+                       FROM users ORDER BY created_at, id"""
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except sqlite3.Error as e:
+            logger.error(f"Error listing users: {e}")
+            return []
+
+    # Whitelist of directly updatable user columns
+    _USER_UPDATABLE = {"email", "display_name", "role", "is_active",
+                       "password_hash", "must_change_password", "last_login"}
+
+    def update_user(self, user_id: int, **fields) -> bool:
+        """Update whitelisted user fields. Returns True on success."""
+        updates = {k: v for k, v in fields.items() if k in self._USER_UPDATABLE}
+        if not updates:
+            return False
+        # Normalize booleans
+        for bool_field in ("is_active", "must_change_password"):
+            if bool_field in updates:
+                updates[bool_field] = 1 if updates[bool_field] else 0
+        set_clause = ", ".join(f"{k} = ?" for k in updates)
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    f"UPDATE users SET {set_clause} WHERE id = ?",
+                    (*updates.values(), user_id)
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"Error updating user {user_id}: {e}")
+            return False
+
+    def delete_user(self, user_id: int) -> bool:
+        """Delete a user and all their sessions."""
+        try:
+            with self._get_connection() as conn:
+                conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                cursor = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"Error deleting user {user_id}: {e}")
+            return False
+
+    def count_active_admins(self) -> int:
+        """Number of active users with the admin role."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND is_active = 1"
+                ).fetchone()
+                return row[0] if row else 0
+        except sqlite3.Error as e:
+            logger.error(f"Error counting admins: {e}")
+            return 0
+
+    def has_role(self, role: str) -> bool:
+        """True if at least one (active or not) user has the given role."""
+        try:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = ?", (role,)
+                ).fetchone()
+                return bool(row and row[0] > 0)
+        except sqlite3.Error as e:
+            logger.error(f"Error checking role {role}: {e}")
+            return False
+
+    # ==================== Sessions Methods ====================
+
+    def create_session(self, token_hash: str, user_id: int, expires_at: str) -> bool:
+        """Store a new session (token hash + expiry, UTC-strings)."""
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                    (token_hash, user_id, expires_at)
+                )
+                conn.commit()
+                return True
+        except sqlite3.Error as e:
+            logger.error(f"Error creating session: {e}")
+            return False
+
+    def get_session_user(self, token_hash: str) -> Optional[dict]:
+        """Return the active, non-expired user bound to a session token hash."""
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    """SELECT u.*, s.token_hash AS session_token_hash,
+                              s.expires_at AS session_expires_at
+                       FROM sessions s
+                       JOIN users u ON u.id = s.user_id
+                       WHERE s.token_hash = ?
+                         AND s.expires_at > datetime('now')
+                         AND u.is_active = 1""",
+                    (token_hash,)
+                ).fetchone()
+                return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Error resolving session: {e}")
+            return None
+
+    def delete_session(self, token_hash: str) -> bool:
+        """Revoke a single session."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    "DELETE FROM sessions WHERE token_hash = ?", (token_hash,)
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"Error deleting session: {e}")
+            return False
+
+    def delete_user_sessions(self, user_id: int, except_token_hash: str = None) -> int:
+        """Revoke all sessions of a user, optionally keeping one (current session)."""
+        try:
+            with self._get_connection() as conn:
+                if except_token_hash:
+                    cursor = conn.execute(
+                        "DELETE FROM sessions WHERE user_id = ? AND token_hash != ?",
+                        (user_id, except_token_hash)
+                    )
+                else:
+                    cursor = conn.execute(
+                        "DELETE FROM sessions WHERE user_id = ?", (user_id,)
+                    )
+                conn.commit()
+                # NOTE: caller can pass its own token to keep the current session alive
+                return cursor.rowcount
+        except sqlite3.Error as e:
+            logger.error(f"Error deleting sessions for user {user_id}: {e}")
+            return 0
+
+    def purge_expired_sessions(self) -> int:
+        """Delete already-expired sessions. Returns number removed."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    "DELETE FROM sessions WHERE expires_at <= datetime('now')"
+                )
+                conn.commit()
+                return cursor.rowcount
+        except sqlite3.Error as e:
+            logger.error(f"Error purging sessions: {e}")
+            return 0
+
+    # ==================== API Keys Methods ====================
+
+    def create_api_key(self, name: str, key_hash: str, key_prefix: str,
+                       role: str = "user", created_by: int = None,
+                       expires_at: str = None) -> Optional[int]:
+        """Store a new API key (hash only). Returns the key id."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    """INSERT INTO api_keys (name, key_hash, key_prefix, role,
+                                             created_by, expires_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (name, key_hash, key_prefix, role, created_by, expires_at)
+                )
+                conn.commit()
+                return cursor.lastrowid
+        except sqlite3.Error as e:
+            logger.error(f"Error creating API key {name}: {e}")
+            return None
+
+    def list_api_keys(self) -> list:
+        """List API keys WITHOUT the secret hash."""
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    """SELECT k.id, k.name, k.key_prefix, k.role, k.created_at,
+                              k.last_used_at, k.expires_at, k.is_active,
+                              u.username AS created_by_username
+                       FROM api_keys k
+                       LEFT JOIN users u ON u.id = k.created_by
+                       ORDER BY k.created_at DESC, k.id DESC"""
+                ).fetchall()
+                return [dict(r) for r in rows]
+        except sqlite3.Error as e:
+            logger.error(f"Error listing API keys: {e}")
+            return []
+
+    def get_active_api_key(self, key_hash: str) -> Optional[dict]:
+        """Resolve an API key by hash: active and not expired only."""
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    """SELECT * FROM api_keys
+                       WHERE key_hash = ?
+                         AND is_active = 1
+                         AND (expires_at IS NULL OR expires_at > datetime('now'))""",
+                    (key_hash,)
+                ).fetchone()
+                return dict(row) if row else None
+        except sqlite3.Error as e:
+            logger.error(f"Error resolving API key: {e}")
+            return None
+
+    def touch_api_key(self, key_id: int):
+        """Update last_used_at (throttled by the caller)."""
+        try:
+            with self._get_connection() as conn:
+                conn.execute(
+                    "UPDATE api_keys SET last_used_at = datetime('now') WHERE id = ?",
+                    (key_id,)
+                )
+                conn.commit()
+        except sqlite3.Error as e:
+            logger.error(f"Error touching API key {key_id}: {e}")
+
+    def update_api_key(self, key_id: int, name: str = None, is_active: bool = None) -> bool:
+        """Rename and/or (de)activate an API key."""
+        try:
+            with self._get_connection() as conn:
+                if name is not None:
+                    conn.execute("UPDATE api_keys SET name = ? WHERE id = ?", (name, key_id))
+                if is_active is not None:
+                    conn.execute("UPDATE api_keys SET is_active = ? WHERE id = ?",
+                                 (1 if is_active else 0, key_id))
+                conn.commit()
+                return True
+        except sqlite3.Error as e:
+            logger.error(f"Error updating API key {key_id}: {e}")
+            return False
+
+    def delete_api_key(self, key_id: int) -> bool:
+        """Revoke (delete) an API key."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.execute("DELETE FROM api_keys WHERE id = ?", (key_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"Error deleting API key {key_id}: {e}")
             return False

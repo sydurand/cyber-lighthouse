@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +13,12 @@ from pydantic import BaseModel
 import re
 
 from api import router, set_server_start_time
+from auth import (
+    ensure_admin_user, get_session_user, hash_token,
+    require_admin, touch_api_key_throttled,
+)
+from config import Config
+from database import Database
 from logging_config import logger
 from task_scheduler import get_scheduler
 
@@ -30,31 +36,93 @@ def get_version() -> str:
 
 
 # ============================================================================
-# API Key Authentication
+# Authentication (user sessions + API keys)
 # ============================================================================
 
+# Legacy single machine key (kept as admin-level bypass for automation)
 API_KEY = os.getenv("API_KEY", "")
 
-# Paths that never require the API key (static assets, the dashboard shell,
-# docs and the unauthenticated health probe).
+# Paths that never require authentication (static assets, the dashboard shell,
+# docs, the health probe and the login endpoint).
 _PUBLIC_PREFIXES = ("/static",)
 _PUBLIC_PATHS = ("/", "/health", "/docs", "/openapi.json", "/redoc")
+_LOGIN_PATH = "/api/auth/login"
+# Endpoints still reachable while a forced password change is pending
+_MUST_CHANGE_ALLOWED = {"/api/auth/me", "/api/auth/password", "/api/auth/logout"}
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
+_auth_db = Database()
 
 
-async def api_key_middleware(request: Request, call_next):
-    """Reject /api/* requests with invalid/missing API key if API_KEY env var is set."""
+async def auth_middleware(request: Request, call_next):
+    """Protect /api/* with a user session cookie or a valid X-API-Key.
+
+    Resolves a principal (session user, admin DB key, user DB key or the
+    legacy env API_KEY) and stores it on request.state. Also enforces:
+      - forced password change (session users),
+      - CSRF check on cookie-session mutations (X-Requested-With header).
+    """
     path = request.url.path
-    if path in _PUBLIC_PATHS or path.startswith(_PUBLIC_PREFIXES) or not path.startswith("/api"):
+    if (path in _PUBLIC_PATHS or path in (_LOGIN_PATH,)
+            or path.startswith(_PUBLIC_PREFIXES)
+            or not path.startswith("/api")):
         return await call_next(request)
 
-    if API_KEY:
-        provided_key = request.headers.get("X-API-Key", "")
-        # Constant-time comparison to avoid leaking the key via timing
-        if not hmac.compare_digest(provided_key, API_KEY):
-            return JSONResponse(
-                status_code=401,
-                content={"error": "Invalid or missing API key. Provide it via X-API-Key header."}
-            )
+    principal = None
+
+    # 1) Machine access: X-API-Key header (legacy env key, then admin-managed keys)
+    provided_key = request.headers.get("X-API-Key", "")
+    if provided_key:
+        if API_KEY and hmac.compare_digest(provided_key, API_KEY):
+            # Constant-time comparison to avoid leaking the key via timing
+            principal = {"type": "env_key", "role": "admin", "name": "env API_KEY"}
+        else:
+            record = _auth_db.get_active_api_key(hash_token(provided_key))
+            if record:
+                principal = {"type": "api_key", "role": record["role"],
+                             "key_id": record["id"], "name": record["name"]}
+                touch_api_key_throttled(_auth_db, record["id"])
+
+    # 2) User session cookie (HttpOnly)
+    if principal is None:
+        token = request.cookies.get(Config.SESSION_COOKIE_NAME)
+        user = get_session_user(_auth_db, token) if token else None
+        if user:
+            principal = {
+                "type": "session",
+                "user_id": user["id"],
+                "username": user["username"],
+                "role": user["role"],
+                "must_change_password": bool(user["must_change_password"]),
+                "token_hash": user["session_token_hash"],
+            }
+
+    if principal is None:
+        return JSONResponse(
+            status_code=401,
+            content={"error": "Authentication required",
+                     "detail": "Sign in via the dashboard, or send a valid X-API-Key header."}
+        )
+
+    request.state.principal = principal
+
+    # Forced password change: only profile-security endpoints are reachable
+    if (principal["type"] == "session" and principal["must_change_password"]
+            and path not in _MUST_CHANGE_ALLOWED):
+        return JSONResponse(
+            status_code=403,
+            content={"error": "Password change required",
+                     "code": "MUST_CHANGE_PASSWORD"}
+        )
+
+    # CSRF: cookie-session mutations must carry the AJAX header.
+    # API-key requests (no browser state) are exempt.
+    if (principal["type"] == "session" and request.method not in _SAFE_METHODS
+            and request.headers.get("X-Requested-With") != "XMLHttpRequest"):
+        return JSONResponse(
+            status_code=403,
+            content={"error": "Missing X-Requested-With header (CSRF protection)"}
+        )
 
     return await call_next(request)
 
@@ -73,10 +141,21 @@ async def lifespan(app: FastAPI):
     logger.info("Cyber-Lighthouse Dashboard server starting...")
     logger.info(f"API documentation available at http://localhost:8000/docs")
 
+    # Authentication: create the initial admin (random password printed once)
+    # when no admin account exists yet, and purge stale sessions.
+    removed = _auth_db.purge_expired_sessions()
+    if removed:
+        logger.info(f"Purged {removed} expired session(s)")
+    bootstrap = ensure_admin_user(_auth_db)
+    if bootstrap:
+        logger.warning("First run detected — connect with the printed admin "
+                       "credentials, the password change will be forced.")
+
     if API_KEY:
-        logger.info("API key authentication enabled")
+        logger.info("Legacy env API_KEY enabled (full machine access)")
     else:
-        logger.warning("API key authentication disabled — set API_KEY env var to protect access")
+        logger.info("No env API_KEY set — access via user sessions and "
+                    "admin-managed API keys only")
 
     # NOTE: TaskQueue was removed from startup: nothing ever submitted tasks
     # to it (ai_tasks.py is called directly), so it only burned a polling thread.
@@ -101,8 +180,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Add API key middleware (runs first, before CORS)
-app.middleware("http")(api_key_middleware)
+# Add authentication middleware (runs first, before CORS)
+app.middleware("http")(auth_middleware)
 
 # CORS: same-origin by default. Only open to specific origins when explicitly
 # configured (allow_origins=["*"] let any website reach the API from a browser).
@@ -195,8 +274,9 @@ async def get_task_status():
 
 
 @app.post("/api/tasks/trigger")
-async def trigger_task(request: TaskTriggerRequest):
-    """Manually trigger a background task."""
+async def trigger_task(request: TaskTriggerRequest,
+                       principal: dict = Depends(require_admin)):
+    """Manually trigger a background task (admin only)."""
     try:
         scheduler = get_scheduler()
 

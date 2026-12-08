@@ -1,9 +1,10 @@
 """Topic clusters API routes."""
 import threading
 
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException
 from fastapi.responses import JSONResponse
 
+from auth import require_admin
 from database import Database
 from logging_config import logger
 
@@ -71,9 +72,9 @@ def get_topics(
 
 
 @router.post("/topics/recluster")
-def recluster_articles() -> JSONResponse:
+def recluster_articles(_: dict = Depends(require_admin)) -> JSONResponse:
     """
-    Re-run article clustering from scratch on ALL articles.
+    Re-run article clustering from scratch on ALL articles. (admin only)
 
     This deletes ALL existing topics and re-clusters all articles,
     which fixes cases where similar articles were incorrectly split

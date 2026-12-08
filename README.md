@@ -15,6 +15,7 @@ Real-time threat intelligence monitoring with semantic clustering, AI-driven ana
 - **Teams integration** — Real-time notifications for new topics
 - **Daily synthesis** — Executive reports with CISA correlation, archived to `reports/`
 - **Web dashboard** — FastAPI UI at `http://localhost:8000`
+- **Authentication** — Login-protected dashboard with `user`/`admin` roles, session cookies, admin-managed API keys
 
 ## Quick Start
 
@@ -94,6 +95,38 @@ Changing LLM is just editing these variables: any OpenAI-compatible
 provider (OpenAI, Mistral, Groq, vLLM, LiteLLM, LM Studio…) can be used
 by pointing `OPENAI_BASE_URL` at its endpoint. Each role can also use a
 different model on the same provider via `AI_MODEL_*` overrides.
+
+### Authentication & User Management
+
+The dashboard is protected by a login page. Users are stored in the SQLite
+database with two roles:
+
+| Role | Access |
+|---|---|
+| `user` | Read alerts/reports/stats, manage own profile, reanalyze alerts |
+| `admin` | Everything a user can do + settings/RSS feeds, task triggers, re-clustering, user management, API keys |
+
+**First startup:** when no admin account exists, one is created automatically
+with a random password printed **once** in the server output (logs/stdout).
+The password change is forced at first login.
+
+```bash
+BOOTSTRAP_ADMIN_USERNAME=admin   # username of the auto-created admin
+SESSION_TTL_HOURS=168            # session lifetime (7 days)
+SECURE_COOKIES=false             # true when serving over HTTPS
+API_KEY=                         # legacy single machine key (full admin access)
+```
+
+**API keys:** admins can generate named keys in the dashboard
+(*API Keys* tab) for scripts/integrations — each key carries a `user` or
+`admin` role, an optional expiry, and can be disabled or revoked at any
+time. Only the key hash is stored; the secret is shown once at creation.
+Send it via the `X-API-Key` header. The legacy `API_KEY` env var still
+works as an all-or-nothing admin bypass.
+
+Passwords are hashed with PBKDF2-HMAC-SHA256 (600 000 iterations) and a
+mandatory unique random salt per password. Session tokens and API keys are
+stored hashed (SHA-256).
 
 ### General Settings
 

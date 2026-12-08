@@ -1,8 +1,9 @@
 """Settings management API routes."""
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
 
+from auth import require_admin
 from database import Database
 from logging_config import logger
 from utils import is_safe_external_url
@@ -56,8 +57,9 @@ async def get_rss_feeds() -> Dict[str, Any]:
 
 
 @router.put("/feeds")
-async def update_rss_feeds(feeds_update: FeedsUpdate) -> Dict[str, Any]:
-    """Update the RSS feeds list."""
+async def update_rss_feeds(feeds_update: FeedsUpdate,
+                           _: dict = Depends(require_admin)) -> Dict[str, Any]:
+    """Update the RSS feeds list. (admin only)"""
     try:
         feeds_data = [f.model_dump() if hasattr(f, 'model_dump') else f.dict() for f in feeds_update.feeds]
         _validate_feed_urls(feeds_data)
@@ -75,8 +77,9 @@ async def update_rss_feeds(feeds_update: FeedsUpdate) -> Dict[str, Any]:
 
 
 @router.post("/feeds")
-async def add_rss_feed(feed: FeedEntry) -> Dict[str, Any]:
-    """Add a new RSS feed."""
+async def add_rss_feed(feed: FeedEntry,
+                       _: dict = Depends(require_admin)) -> Dict[str, Any]:
+    """Add a new RSS feed. (admin only)"""
     try:
         feeds = db.get_setting("rss_feeds", [])
         feed_data = feed.model_dump() if hasattr(feed, 'model_dump') else feed.dict()
@@ -101,8 +104,9 @@ async def add_rss_feed(feed: FeedEntry) -> Dict[str, Any]:
 
 
 @router.put("/feeds/{feed_name}")
-async def update_rss_feed(feed_name: str, feed_update: FeedEntry) -> Dict[str, Any]:
-    """Update an existing RSS feed."""
+async def update_rss_feed(feed_name: str, feed_update: FeedEntry,
+                          _: dict = Depends(require_admin)) -> Dict[str, Any]:
+    """Update an existing RSS feed. (admin only)"""
     try:
         feeds = db.get_setting("rss_feeds", [])
         feed_data = feed_update.model_dump() if hasattr(feed_update, 'model_dump') else feed_update.dict()
@@ -136,8 +140,9 @@ async def update_rss_feed(feed_name: str, feed_update: FeedEntry) -> Dict[str, A
 
 
 @router.delete("/feeds/{feed_name}")
-async def delete_rss_feed(feed_name: str) -> Dict[str, str]:
-    """Delete an RSS feed."""
+async def delete_rss_feed(feed_name: str,
+                          _: dict = Depends(require_admin)) -> Dict[str, str]:
+    """Delete an RSS feed. (admin only)"""
     try:
         feeds = db.get_setting("rss_feeds", [])
         original_count = len(feeds)
@@ -207,8 +212,9 @@ async def get_setting(key: str) -> Dict[str, Any]:
 
 
 @router.put("/{key}")
-async def update_setting(key: str, update: SettingUpdate) -> Dict[str, Any]:
-    """Update or create a setting."""
+async def update_setting(key: str, update: SettingUpdate,
+                         _: dict = Depends(require_admin)) -> Dict[str, Any]:
+    """Update or create a setting. (admin only)"""
     try:
         success = db.set_setting(key, update.value, update.category or "general")
         if not success:
@@ -224,8 +230,9 @@ async def update_setting(key: str, update: SettingUpdate) -> Dict[str, Any]:
 
 
 @router.delete("/{key}")
-async def delete_setting(key: str) -> Dict[str, str]:
-    """Delete a setting."""
+async def delete_setting(key: str,
+                         _: dict = Depends(require_admin)) -> Dict[str, str]:
+    """Delete a setting. (admin only)"""
     try:
         success = db.delete_setting(key)
         if not success:

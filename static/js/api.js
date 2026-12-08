@@ -30,6 +30,7 @@ class APIClient {
 
   /**
    * Get the API key (set via ?api_key= in the URL, localStorage, or prompt)
+   * Legacy machine access — the dashboard itself uses session cookies.
    */
   getApiKey() {
     let key = localStorage.getItem("lighthouse_api_key") || "";
@@ -50,6 +51,7 @@ class APIClient {
     try {
       const headers = {
         "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest", // CSRF guard for session mutations
         ...options.headers,
       };
       const apiKey = this.getApiKey();
@@ -60,19 +62,25 @@ class APIClient {
       const response = await fetch(`${this.baseURL}${endpoint}`, {
         ...options,
         headers,
+        credentials: "same-origin", // send the HttpOnly session cookie
       });
 
-      if (response.status === 401) {
-        // Ask for a key once and persist it, then let the caller retry
-        const entered = window.prompt("API key required (set on the server via API_KEY):");
-        if (entered) {
-          localStorage.setItem("lighthouse_api_key", entered);
+      if (response.status === 401 && !endpoint.startsWith("/auth/")) {
+        // Session expired/invalid: let the app switch back to the login screen
+        window.dispatchEvent(new CustomEvent("clh:unauthorized"));
+        throw new Error("Unauthorized — please sign in");
+      }
+      if (response.status === 403) {
+        const errBody = await response.json().catch(() => ({}));
+        if (errBody.code === "MUST_CHANGE_PASSWORD") {
+          window.dispatchEvent(new CustomEvent("clh:must-change-password"));
         }
-        throw new Error("Unauthorized — API key missing or invalid");
+        throw new Error(errBody.error || errBody.detail || "Forbidden");
       }
 
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.detail || errBody.error || `HTTP error! status: ${response.status}`);
       }
 
       const data = await response.json();
@@ -204,6 +212,7 @@ class APIClient {
   async exportAlerts(format = "markdown", limit = 100) {
     const response = await fetch(`${this.baseURL}/export/alerts?format=${format}&limit=${limit}`, {
       headers: this.authHeaders(),
+      credentials: "same-origin",
     });
     if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
 
@@ -221,6 +230,7 @@ class APIClient {
   async exportReport(index, format = "markdown") {
     const response = await fetch(`${this.baseURL}/export/report/${index}?format=${format}`, {
       headers: this.authHeaders(),
+      credentials: "same-origin",
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: "Export failed" }));
@@ -257,6 +267,74 @@ class APIClient {
    */
   async getVersion() {
     return this.fetch("/version");
+  }
+
+  // ==================== Authentication ====================
+
+  async login(username, password) {
+    return this.fetch("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password }),
+    });
+  }
+
+  async logout() {
+    return this.fetch("/auth/logout", { method: "POST" });
+  }
+
+  async getMe() {
+    return this.fetch("/auth/me");
+  }
+
+  async updateProfile(fields) {
+    return this.fetch("/auth/me", { method: "PUT", body: JSON.stringify(fields) });
+  }
+
+  async changePassword(currentPassword, newPassword) {
+    return this.fetch("/auth/password", {
+      method: "POST",
+      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+    });
+  }
+
+  // ==================== Admin: users ====================
+
+  async listUsers() {
+    return this.fetch("/admin/users");
+  }
+
+  async createUser(payload) {
+    return this.fetch("/admin/users", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  async updateUser(userId, payload) {
+    return this.fetch(`/admin/users/${userId}`, { method: "PUT", body: JSON.stringify(payload) });
+  }
+
+  async resetUserPassword(userId) {
+    return this.fetch(`/admin/users/${userId}/reset-password`, { method: "POST" });
+  }
+
+  async deleteUser(userId) {
+    return this.fetch(`/admin/users/${userId}`, { method: "DELETE" });
+  }
+
+  // ==================== Admin: API keys ====================
+
+  async listApiKeys() {
+    return this.fetch("/admin/api-keys");
+  }
+
+  async createApiKey(payload) {
+    return this.fetch("/admin/api-keys", { method: "POST", body: JSON.stringify(payload) });
+  }
+
+  async updateApiKey(keyId, payload) {
+    return this.fetch(`/admin/api-keys/${keyId}`, { method: "PUT", body: JSON.stringify(payload) });
+  }
+
+  async deleteApiKey(keyId) {
+    return this.fetch(`/admin/api-keys/${keyId}`, { method: "DELETE" });
   }
 }
 

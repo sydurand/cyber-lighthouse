@@ -67,6 +67,15 @@ class Config:
     # Database
     DATABASE_FILE = os.getenv("DATABASE_FILE", "articles.db")
 
+    # Authentication (dashboard users & sessions)
+    SESSION_COOKIE_NAME = os.getenv("SESSION_COOKIE_NAME", "clh_session")
+    SESSION_TTL_HOURS = float(os.getenv("SESSION_TTL_HOURS", "168"))  # 7 days
+    # Set Secure flag on the session cookie (enable when serving over HTTPS)
+    SECURE_COOKIES = os.getenv("SECURE_COOKIES", "false").lower() in ("1", "true", "yes", "on")
+    # Username of the admin account auto-created on first startup (with a
+    # random password printed in the server output)
+    BOOTSTRAP_ADMIN_USERNAME = os.getenv("BOOTSTRAP_ADMIN_USERNAME", "admin").lower().strip()
+
     # JSON export (for backward compatibility)
     JSON_DATABASE_FILE = os.getenv("JSON_DATABASE_FILE", "base_veille.json")
 
