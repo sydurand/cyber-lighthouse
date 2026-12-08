@@ -1,9 +1,10 @@
 """System status, statistics, bookmarks, and export API routes."""
 import os
-import hashlib
 import io
+import json
 import time
 from datetime import datetime, timedelta
+from typing import Optional
 from fastapi import APIRouter, Query, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -162,21 +163,55 @@ async def get_version() -> dict:
 
 
 @router.get("/export/alerts")
-def export_alerts(format: str = Query("markdown", pattern="^(markdown|csv)$"), limit: int = Query(100, ge=1, le=1000)):
-    """Export alerts to markdown or CSV as a downloadable file."""
+def export_alerts(
+    format: str = Query("markdown", pattern="^(markdown|csv)$"),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    severity: Optional[str] = Query(None, description="critical, high, medium or low"),
+    search: Optional[str] = Query(None, description="Substring in title, analysis or content"),
+    source: Optional[str] = Query(None, description="Comma-separated list of sources"),
+    tag: Optional[str] = Query(None, description="Substring matched against article tags"),
+    date_from: Optional[str] = Query(None, description="Start date (YYYY-MM-DD)"),
+    date_to: Optional[str] = Query(None, description="End date (YYYY-MM-DD)"),
+):
+    """Export alerts to markdown or CSV as a downloadable file.
+
+    Accepts the same filters as /api/alerts so the dashboard can export exactly
+    what it is showing: this endpoint used to read the whole articles table and
+    ignore every filter.
+    """
     try:
-        articles = db.get_all_articles()
-        articles_sorted = sorted(articles, key=lambda x: x.get("date", ""), reverse=True)[:limit]
+        sources = [s.strip() for s in source.split(",") if s.strip()] if source else None
+        articles, _ = db.get_articles(
+            search=search,
+            sources=sources,
+            tag=tag,
+            severity=severity,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+        )
 
         alerts_data = []
-        for article in articles_sorted:
+        for article in articles:
             title = article.get("title", "")
             content = article.get("content", "")
             analysis = article.get("analysis") or cache.get_analysis(title, content)
-            tags_cache_key = hashlib.sha256(f"tags:{title}".encode()).hexdigest()
-            from utils import _tag_cache
-            tags = _tag_cache.get(tags_cache_key, [])
-            severity = detect_severity_with_ai(analysis or "", title, tags)
+
+            tags = []
+            raw_tags = article.get("tags_json")
+            if raw_tags:
+                try:
+                    tags = json.loads(raw_tags)
+                except (TypeError, ValueError):
+                    tags = []
+            if not tags:
+                tags = db.get_article_tags(article.get("id", 0)) or []
+
+            severity_value = article.get("severity") or detect_severity_with_ai(
+                analysis or "", title, tags
+            )
 
             alerts_data.append({
                 'id': article.get('id', 0),
@@ -186,7 +221,7 @@ def export_alerts(format: str = Query("markdown", pattern="^(markdown|csv)$"), l
                 'link': article.get('link', ''),
                 'analysis': analysis or '',
                 'tags': tags,
-                'severity': severity
+                'severity': severity_value
             })
 
         if format == "csv":

@@ -7,6 +7,8 @@ Regression guards for two bugs found while redesigning the dashboard:
     never show more than one page and the severity badges counted the page
     instead of the filtered set.
 """
+import csv
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -318,6 +320,48 @@ class TestStatsSeverity:
         stats = client.get("/api/stats", headers=KEYS).json()["severity_counts"]
         for severity, count in stats.items():
             assert get_alerts(client, severity=severity, limit=100)["total_count"] == count
+
+
+class TestAlertsExport:
+    """The dashboard tells users the export follows the active filters."""
+
+    def _csv(self, client, **params):
+        resp = client.get("/api/export/alerts",
+                          params={"format": "csv", **params}, headers=KEYS)
+        assert resp.status_code == 200, resp.text
+        return [line for line in resp.text.splitlines() if line.strip()]
+
+    def test_severity_filter_is_applied(self, client):
+        lines = self._csv(client, severity="critical", limit=100)
+        header = lines[0].split(",")
+        severity_col = [c.strip('"') for c in header].index("severity")
+        rows = [line for line in lines[1:]]
+        assert rows, "expected at least one exported row"
+        severities = {next(csv.reader([row]))[severity_col] for row in rows}
+        assert severities == {"critical"}
+
+    def test_search_filter_is_applied(self, client):
+        lines = self._csv(client, search="Phishing", limit=100)
+        titles = [next(csv.reader([line]))[1] for line in lines[1:]]
+        assert titles
+        assert all("phishing" in t.lower() for t in titles)
+
+    def test_tag_filter_is_applied(self, client):
+        lines = self._csv(client, tag="Ransomware", limit=100)
+        tags_col = [c.strip('"') for c in lines[0].split(",")].index("tags")
+        for line in lines[1:]:
+            assert "Ransomware" in next(csv.reader([line]))[tags_col]
+
+    def test_limit_still_bounds_the_export(self, client):
+        assert len(self._csv(client, limit=5)) - 1 == 5
+
+    def test_markdown_export_still_works(self, client):
+        resp = client.get("/api/export/alerts", params={"severity": "critical"}, headers=KEYS)
+        assert resp.status_code == 200
+        assert "filename=" in resp.headers.get("content-disposition", "")
+
+    def test_export_requires_a_principal(self, client):
+        assert client.get("/api/export/alerts").status_code == 401
 
 
 class TestAuthenticationStillApplies:
