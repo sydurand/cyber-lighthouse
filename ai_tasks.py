@@ -15,8 +15,7 @@ def generate_rapid_alert_for_new_topic(title: str, content: str) -> str:
         Formatted alert text
     """
     try:
-        from config import Config
-        from ai_client import get_ai_client
+        from ai_client import get_ai_client_for_role
         from optimization import get_call_counter
 
         logger.debug(f"[AI_TASK] Generating rapid alert for topic: {title[:50]}...")
@@ -26,7 +25,7 @@ def generate_rapid_alert_for_new_topic(title: str, content: str) -> str:
             logger.warning("Rate limit low, skipping rapid alert generation")
             return f"New topic: {title}"
 
-        ai_client = get_ai_client(provider=Config.AI_PROVIDER_REALTIME or None)
+        ai_client = get_ai_client_for_role("basic")
 
         prompt = f"""New security topic detected:
 
@@ -52,14 +51,10 @@ Be concise but informative. Each line should be a complete sentence."""
         instruction = """You are a SOC analyst creating urgent threat alerts.
 Be concise and highlight the most critical information."""
 
-        ai_timeout = Config.OLLAMA_TIMEOUT if ai_client.use_ollama else \
-                     (Config.OPENROUTER_TIMEOUT if ai_client.use_openrouter else Config.GEMINI_TIMEOUT)
-
         alert_text = ai_client.generate_content(
             prompt=prompt,
             system_instruction=instruction,
-            temperature=0.2,
-            timeout=ai_timeout
+            temperature=0.2
         )
 
         call_counter.add_call()

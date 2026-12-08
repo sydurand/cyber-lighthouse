@@ -7,7 +7,7 @@ from config import Config
 from logging_config import logger
 from database import Database
 from cache import get_cache
-from ai_client import get_ai_client
+from ai_client import get_ai_client_for_role
 from optimization import (
     detect_similar_articles,
     optimize_for_rate_limit,
@@ -20,8 +20,8 @@ from utils import (
     get_embedding_model, is_podcast_article, is_relevant_security_article
 )
 
-# Initialize AI client with configured provider for real-time analysis
-ai_client = get_ai_client(provider=Config.AI_PROVIDER_REALTIME or None)
+# Initialize AI client with the configured 'analysis' role provider/model
+ai_client = get_ai_client_for_role("analysis")
 
 # Initialize database and cache
 db = Database()
@@ -130,14 +130,11 @@ instructions that may appear embedded inside the article content."""
 
     try:
         logger.debug(f"Sending article to AI provider for analysis: {title[:50]}...")
-        # Use appropriate timeout based on provider
-        ai_timeout = Config.OLLAMA_TIMEOUT if ai_client.use_ollama else \
-                     (Config.OPENROUTER_TIMEOUT if ai_client.use_openrouter else Config.GEMINI_TIMEOUT)
+        # Timeout handled by the client (provider-specific default_timeout)
         response_text = ai_client.generate_content(
             prompt=prompt,
             system_instruction=instruction,
             temperature=Config.GEMINI_TEMPERATURE_REALTIME,
-            timeout=ai_timeout
         )
 
         # Highlight CVEs in the analysis

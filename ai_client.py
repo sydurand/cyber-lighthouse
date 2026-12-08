@@ -1,4 +1,16 @@
-"""Abstraction layer for AI providers."""
+"""Abstraction layer for AI providers.
+
+Supported providers:
+  - 'openrouter': OpenRouter API (OpenAI-compatible)
+  - 'openai': any OpenAI-compatible Chat Completions API (OpenAI, Mistral,
+    Groq, vLLM, LM Studio, LiteLLM...) — point OPENAI_BASE_URL at the endpoint
+  - 'gemini': Google Gemini SDK (legacy)
+  - 'ollama': local/self-hosted Ollama
+
+Each AI *role* ('basic' / 'analysis') can use its own provider and model,
+configured through AI_PROVIDER_BASIC / AI_MODEL_BASIC and
+AI_PROVIDER_ANALYSIS / AI_MODEL_ANALYSIS in .env.
+"""
 import requests
 import time
 import threading
@@ -6,56 +18,94 @@ from logging_config import logger
 from config import Config
 from optimization import increment_active_llm_requests, decrement_active_llm_requests
 
+# OpenRouter exposes the OpenAI Chat Completions schema
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+# Auto-selection priority when no provider is forced
+PROVIDER_PRIORITY = ("openrouter", "openai", "gemini", "ollama")
+
 
 class AIClient:
     """Unified client for AI providers."""
 
-    def __init__(self, provider: str = None):
+    def __init__(self, provider: str = None, model: str = None):
         """
         Initialize the appropriate AI provider.
 
         Args:
-            provider: Force a specific provider ('ollama', 'openrouter', 'gemini').
-                      If None, auto-select based on available config.
+            provider: Force a specific provider ('ollama', 'openrouter',
+                      'openai', 'gemini'). If None (or not configured),
+                      auto-select based on available config.
+            model: Optional model override for the selected provider.
+                   If None, use the provider's configured default model.
         """
         self.provider_name = provider
+        self.model_override = (model or "").strip() or None
         self.use_openrouter = False
+        self.use_openai = False
         self.use_gemini = False
         self.use_ollama = False
+        self.api_key = None
+        self.base_url = None
+        self.default_timeout = 60
 
         # Validate configuration
-        has_openrouter = bool(Config.OPENROUTER_API_KEY)
-        has_gemini = bool(Config.GOOGLE_API_KEY)
-        has_ollama = bool(Config.OLLAMA_BASE_URL and Config.OLLAMA_MODEL)
+        available = {
+            "openrouter": bool(Config.OPENROUTER_API_KEY),
+            "openai": bool(Config.OPENAI_API_KEY),
+            "gemini": bool(Config.GOOGLE_API_KEY),
+            "ollama": bool(Config.OLLAMA_BASE_URL and Config.OLLAMA_MODEL),
+        }
 
-        if not has_openrouter and not has_gemini and not has_ollama:
+        if not any(available.values()):
             raise ValueError(
                 "At least one AI provider must be configured: "
-                "OPENROUTER_API_KEY, GOOGLE_API_KEY, or OLLAMA_BASE_URL+OLLAMA_MODEL"
+                "OPENROUTER_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, "
+                "or OLLAMA_BASE_URL+OLLAMA_MODEL"
             )
 
-        if self.provider_name == "ollama" or (provider is None and not has_openrouter and not has_gemini):
-            self._init_ollama()
-        elif self.provider_name == "openrouter" or (provider is None and has_openrouter):
-            self._init_openrouter()
-        elif self.provider_name == "gemini" or (provider is None and has_gemini):
-            self._init_gemini()
+        if provider and available.get(provider):
+            self._init_provider(provider)
         else:
-            # Fallback to first available
-            if has_openrouter:
-                self._init_openrouter()
-            elif has_gemini:
-                self._init_gemini()
-            elif has_ollama:
-                self._init_ollama()
+            if provider:
+                logger.warning(
+                    f"Requested provider '{provider}' is not configured — "
+                    f"falling back to auto-selection."
+                )
+            # Auto-select: first configured provider by priority
+            for name in PROVIDER_PRIORITY:
+                if available[name]:
+                    self._init_provider(name)
+                    break
+
+    def _init_provider(self, name: str):
+        """Dispatch to the right provider initializer."""
+        {
+            "openrouter": self._init_openrouter,
+            "openai": self._init_openai,
+            "gemini": self._init_gemini,
+            "ollama": self._init_ollama,
+        }[name]()
 
     def _init_openrouter(self):
-        """Initialize OpenRouter provider."""
+        """Initialize OpenRouter provider (OpenAI-compatible endpoint)."""
         self.use_openrouter = True
         self.api_key = Config.OPENROUTER_API_KEY
-        self.model = Config.OPENROUTER_MODEL
+        self.base_url = OPENROUTER_BASE_URL
+        self.model = self.model_override or Config.OPENROUTER_MODEL
         self.provider = "OpenRouter"
+        self.default_timeout = Config.OPENROUTER_TIMEOUT
         logger.info(f"Using OpenRouter with model: {self.model}")
+
+    def _init_openai(self):
+        """Initialize generic OpenAI-compatible provider."""
+        self.use_openai = True
+        self.api_key = Config.OPENAI_API_KEY
+        self.base_url = (Config.OPENAI_BASE_URL or "https://api.openai.com/v1").rstrip("/")
+        self.model = self.model_override or Config.OPENAI_MODEL
+        self.provider = "OpenAI"
+        self.default_timeout = Config.OPENAI_TIMEOUT
+        logger.info(f"Using OpenAI-compatible API at {self.base_url} with model: {self.model}")
 
     def _init_gemini(self):
         """Initialize Gemini provider."""
@@ -71,16 +121,18 @@ class AIClient:
             # Older SDK without HttpOptions: fall back to default client
             self.client = genai.Client(api_key=Config.GOOGLE_API_KEY)
         self.api_key = Config.GOOGLE_API_KEY
-        self.model = Config.GEMINI_MODEL
+        self.model = self.model_override or Config.GEMINI_MODEL
         self.provider = "Gemini"
+        self.default_timeout = Config.GEMINI_TIMEOUT
         logger.info(f"Using Gemini with model: {self.model}")
 
     def _init_ollama(self):
         """Initialize Ollama provider."""
         self.use_ollama = True
         self.base_url = Config.OLLAMA_BASE_URL.rstrip("/")
-        self.model = Config.OLLAMA_MODEL
+        self.model = self.model_override or Config.OLLAMA_MODEL
         self.provider = "Ollama"
+        self.default_timeout = Config.OLLAMA_TIMEOUT
         logger.info(f"Using Ollama with model: {self.model} at {self.base_url}")
 
     def generate_content(
@@ -88,7 +140,7 @@ class AIClient:
         prompt: str,
         system_instruction: str = "",
         temperature: float = 0.2,
-        timeout: int = 60
+        timeout: int = None
     ) -> str:
         """
         Generate content using the configured AI provider.
@@ -97,15 +149,18 @@ class AIClient:
             prompt: The user prompt/content to analyze
             system_instruction: System instruction for the model
             temperature: Temperature for response generation (0.0-1.0)
-            timeout: Request timeout in seconds
+            timeout: Request timeout in seconds (None -> provider default,
+                     see self.default_timeout)
 
         Returns:
             Generated text response
         """
+        if timeout is None:
+            timeout = self.default_timeout
         try:
             increment_active_llm_requests()
-            if self.use_openrouter:
-                return self._openrouter_generate(
+            if self.use_openrouter or self.use_openai:
+                return self._openai_compatible_generate(
                     prompt, system_instruction, temperature, timeout
                 )
             elif self.use_gemini:
@@ -119,17 +174,23 @@ class AIClient:
         finally:
             decrement_active_llm_requests()
 
-    def _openrouter_generate(
+    def _openai_compatible_generate(
         self,
         prompt: str,
         system_instruction: str,
         temperature: float,
         timeout: int = None
     ) -> str:
-        """Generate content using OpenRouter API with rate limit handling."""
+        """Generate content using any OpenAI-compatible /chat/completions API.
+
+        Shared by OpenRouter and the generic OpenAI provider, with rate
+        limit (429) handling and exponential backoff.
+        """
         max_retries = 3
         retry_delay = 1
-        request_timeout = timeout if timeout is not None else Config.OPENROUTER_TIMEOUT
+        request_timeout = timeout if timeout is not None else self.default_timeout
+        endpoint = f"{self.base_url}/chat/completions"
+        provider_label = self.provider
 
         for attempt in range(max_retries):
             try:
@@ -156,12 +217,12 @@ class AIClient:
                     "temperature": temperature,
                 }
 
-                logger.debug(f"OpenRouter request (attempt {attempt + 1}/{max_retries}): {self.model}")
+                logger.debug(f"{provider_label} request (attempt {attempt + 1}/{max_retries}): {self.model}")
                 response = requests.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
+                    endpoint,
                     headers=headers,
                     json=payload,
-                    timeout=request_timeout  # was `timeout` -> None meant NO timeout at all
+                    timeout=request_timeout
                 )
 
                 # Check for rate limit (429)
@@ -179,7 +240,7 @@ class AIClient:
                     error_data = response.json()
                     error_msg = error_data.get("error", {}).get("message", "Rate limited")
                     logger.warning(
-                        f"OpenRouter rate limited (429): {error_msg}. "
+                        f"{provider_label} rate limited (429): {error_msg}. "
                         f"Retrying in {wait_time}s... (attempt {attempt + 1}/{max_retries})"
                     )
 
@@ -195,17 +256,17 @@ class AIClient:
                 result = response.json()
 
                 if "choices" not in result or not result["choices"]:
-                    raise ValueError("No content in OpenRouter response")
+                    raise ValueError(f"No content in {provider_label} response")
 
                 return result["choices"][0]["message"]["content"]
 
             except requests.exceptions.RequestException as e:
-                logger.error(f"OpenRouter API error (attempt {attempt + 1}): {e}")
+                logger.error(f"{provider_label} API error (attempt {attempt + 1}): {e}")
                 if attempt == max_retries - 1:
                     raise
                 time.sleep(retry_delay * (2 ** attempt))
             except Exception as e:
-                logger.error(f"Error generating content with OpenRouter (attempt {attempt + 1}): {e}")
+                logger.error(f"Error generating content with {provider_label} (attempt {attempt + 1}): {e}")
                 if attempt == max_retries - 1:
                     raise
                 time.sleep(retry_delay * (2 ** attempt))
@@ -246,8 +307,8 @@ class AIClient:
         """Generate content using Ollama API."""
         max_retries = 3
         retry_delay = 2
-        # Use passed timeout if provided, otherwise fall back to config
-        request_timeout = timeout if timeout is not None else Config.OLLAMA_TIMEOUT
+        # Use passed timeout if provided, otherwise fall back to provider default
+        request_timeout = timeout if timeout is not None else self.default_timeout
         # (removed: max(..., Config.OLLAMA_TIMEOUT) used to override short caller
         # timeouts like 30s with the 120s config floor)
 
@@ -309,16 +370,29 @@ _clients = {}
 _client_lock = threading.Lock()
 
 
-def get_ai_client(provider: str = None) -> AIClient:
+def get_ai_client(provider: str = None, model: str = None) -> AIClient:
     """Get or create the global AI client instance (thread-safe).
 
     Args:
-        provider: Optional provider name ('ollama', 'openrouter', 'gemini').
-                  Creates a separate cached instance per provider.
+        provider: Optional provider name ('ollama', 'openrouter', 'openai', 'gemini').
+        model: Optional model override for the chosen provider.
+               Creates a separate cached instance per (provider, model) pair.
     """
-    cache_key = provider or "default"
+    cache_key = f"{provider or 'default'}:{model or ''}"
     if cache_key not in _clients:
         with _client_lock:
             if cache_key not in _clients:
-                _clients[cache_key] = AIClient(provider=provider)
+                _clients[cache_key] = AIClient(provider=provider, model=model)
     return _clients[cache_key]
+
+
+def get_ai_client_for_role(role: str) -> AIClient:
+    """Get the cached AI client configured for a use-case role.
+
+    Args:
+        role: 'basic' (relevance filtering, tags, clustering verification,
+              rapid alerts) or 'analysis' (article analysis, daily synthesis).
+              Provider and model come from Config (AI_PROVIDER_* / AI_MODEL_*).
+    """
+    provider, model = Config.get_ai_role_config(role)
+    return get_ai_client(provider=provider or None, model=model or None)

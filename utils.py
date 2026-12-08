@@ -358,8 +358,7 @@ def is_relevant_security_article(title: str, content: str) -> bool:
 
     # AI decides using both positive and negative signals
     try:
-        from config import Config
-        from ai_client import get_ai_client
+        from ai_client import get_ai_client_for_role
         from optimization import get_call_counter
 
         call_counter = get_call_counter()
@@ -369,7 +368,7 @@ def is_relevant_security_article(title: str, content: str) -> bool:
             _relevance_cache[cache_key] = False
             return False
 
-        ai_client = get_ai_client(provider=Config.AI_PROVIDER_REALTIME or None)
+        ai_client = get_ai_client_for_role("basic")
 
         neg_context = ""
         if weak_signals:
@@ -471,8 +470,7 @@ def extract_tags_with_ai(title: str, analysis: str, content: str = "") -> list:
 
     # Try AI extraction first (maps to controlled vocabulary)
     try:
-        from config import Config
-        from ai_client import get_ai_client
+        from ai_client import get_ai_client_for_role
         from optimization import get_call_counter
 
         # Check if we can make API call
@@ -483,7 +481,7 @@ def extract_tags_with_ai(title: str, analysis: str, content: str = "") -> list:
             _tag_cache[cache_key] = fallback_tags
             return fallback_tags
 
-        ai_client = get_ai_client(provider=Config.AI_PROVIDER_REALTIME or None)
+        ai_client = get_ai_client_for_role("basic")
 
         # Build controlled tag list for AI reference
         valid_tags = get_tag_categories()
@@ -1106,8 +1104,7 @@ def deduplicate_alerts_with_ai(alerts: list) -> dict:
         }
 
     try:
-        from config import Config
-        from ai_client import get_ai_client
+        from ai_client import get_ai_client_for_role
         from optimization import get_call_counter
 
         call_counter = get_call_counter()
@@ -1117,7 +1114,7 @@ def deduplicate_alerts_with_ai(alerts: list) -> dict:
             logger.info(f"Rate limit low, skipping AI deduplication")
             return _deduplicate_by_keywords(alerts)
 
-        ai_client = get_ai_client(provider=Config.AI_PROVIDER_REALTIME or None)
+        ai_client = get_ai_client_for_role("basic")
 
         # Limit to 15 alerts to reduce token usage and API calls
         alerts_to_analyze = alerts[:15]
@@ -1451,14 +1448,14 @@ def _ai_verify_similarity(title1: str, content1: str, title2: str, content2: str
     Used for Tier 2 clustering (borderline semantic similarity).
     """
     try:
-        from ai_client import get_ai_client
+        from ai_client import get_ai_client_for_role
         from optimization import get_call_counter
 
         call_counter = get_call_counter()
         if not call_counter.can_make_call():
             return False
 
-        ai_client = get_ai_client(provider=Config.AI_PROVIDER_REALTIME or None)
+        ai_client = get_ai_client_for_role("basic")
         
         prompt = f"""Compare these two cybersecurity articles:
 

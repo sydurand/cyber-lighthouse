@@ -70,15 +70,30 @@ GEMINI_MODEL=gemini-2.5-flash
 OPENROUTER_API_KEY=your-openrouter-key
 OPENROUTER_MODEL=meta-llama/llama-3.3-70b-instruct:free
 
-# Option 3: Ollama (local/self-hosted)
+# Option 3: OpenAI-compatible API (OpenAI, Mistral, Groq, vLLM, LM Studio...)
+OPENAI_API_KEY=your-openai-key
+OPENAI_BASE_URL=https://api.openai.com/v1   # any OpenAI-compatible endpoint
+OPENAI_MODEL=gpt-4o-mini
+OPENAI_TIMEOUT=60
+
+# Option 4: Ollama (local/self-hosted)
 OLLAMA_BASE_URL=http://localhost:11434
 OLLAMA_MODEL=llama3.2
 OLLAMA_TIMEOUT=120
 
-# Provider selection per use case (leave empty for auto-select)
-AI_PROVIDER_REALTIME=ollama
-AI_PROVIDER_DAILY=gemini
+# Provider/model selection per AI role (leave empty for auto-select)
+# - BASIC: relevance filtering, tags, clustering verification, rapid alerts
+# - ANALYSIS: real-time article analysis + daily summary
+AI_PROVIDER_BASIC=ollama
+AI_MODEL_BASIC=llama3.2
+AI_PROVIDER_ANALYSIS=openai
+AI_MODEL_ANALYSIS=gpt-4o
 ```
+
+Changing LLM is just editing these variables: any OpenAI-compatible
+provider (OpenAI, Mistral, Groq, vLLM, LiteLLM, LM Studio…) can be used
+by pointing `OPENAI_BASE_URL` at its endpoint. Each role can also use a
+different model on the same provider via `AI_MODEL_*` overrides.
 
 ### General Settings
 

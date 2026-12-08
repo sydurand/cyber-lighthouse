@@ -13,6 +13,13 @@ class Config:
     OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
     OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
 
+    # OpenAI-compatible API (OpenAI, Mistral, Groq, vLLM, LM Studio, LiteLLM...)
+    # Any endpoint exposing the OpenAI Chat Completions schema works:
+    # just point OPENAI_BASE_URL at it.
+    OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+    OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+
     # Legacy Google Gemini API (for backward compatibility)
     GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -25,10 +32,37 @@ class Config:
     # OpenRouter API timeout (in seconds)
     OPENROUTER_TIMEOUT = int(os.getenv("OPENROUTER_TIMEOUT", "60"))
 
-    # Provider selection per use case
-    # Valid values: 'ollama', 'openrouter', 'gemini', or '' (auto-select)
-    AI_PROVIDER_REALTIME = os.getenv("AI_PROVIDER_REALTIME", "").lower().strip()
-    AI_PROVIDER_DAILY = os.getenv("AI_PROVIDER_DAILY", "").lower().strip()
+    # OpenAI-compatible API timeout (in seconds)
+    OPENAI_TIMEOUT = int(os.getenv("OPENAI_TIMEOUT", "60"))
+
+    # Provider/model selection per AI role
+    # Valid providers: 'ollama', 'openrouter', 'openai', 'gemini', or '' (auto-select)
+    # Models: '' means use the provider's default model (e.g. OPENAI_MODEL).
+    # - BASIC: light tasks (relevance filtering, tag extraction, clustering
+    #   verification, rapid alerts) — fast/cheap models
+    # - ANALYSIS: deep tasks (real-time article analysis, daily synthesis)
+    AI_PROVIDER_BASIC = os.getenv("AI_PROVIDER_BASIC", "").lower().strip()
+    AI_MODEL_BASIC = os.getenv("AI_MODEL_BASIC", "").strip()
+    AI_PROVIDER_ANALYSIS = os.getenv("AI_PROVIDER_ANALYSIS", "").lower().strip()
+    AI_MODEL_ANALYSIS = os.getenv("AI_MODEL_ANALYSIS", "").strip()
+
+    @classmethod
+    def get_ai_role_config(cls, role: str) -> tuple:
+        """Return the (provider, model) configured for an AI role.
+
+        Args:
+            role: 'basic' or 'analysis'
+
+        Returns:
+            Tuple of (provider, model). Empty strings mean respectively
+            'auto-select provider' / 'provider default model'.
+        """
+        role = (role or "").lower().strip()
+        if role == "basic":
+            return cls.AI_PROVIDER_BASIC, cls.AI_MODEL_BASIC
+        if role == "analysis":
+            return cls.AI_PROVIDER_ANALYSIS, cls.AI_MODEL_ANALYSIS
+        raise ValueError(f"Unknown AI role: {role!r} (expected 'basic' or 'analysis')")
 
     # Database
     DATABASE_FILE = os.getenv("DATABASE_FILE", "articles.db")
@@ -127,10 +161,12 @@ class Config:
     @classmethod
     def validate(cls):
         """Validate that all required configuration is present."""
-        if not cls.OPENROUTER_API_KEY and not cls.GOOGLE_API_KEY and not cls.OLLAMA_BASE_URL:
+        if not (cls.OPENROUTER_API_KEY or cls.OPENAI_API_KEY
+                or cls.GOOGLE_API_KEY or cls.OLLAMA_BASE_URL):
             raise ValueError(
-                "Either OPENROUTER_API_KEY, GOOGLE_API_KEY, or OLLAMA_BASE_URL environment variable is required. "
-                "Set one of them in .env file or export it as an environment variable."
+                "At least one AI provider must be configured: set OPENROUTER_API_KEY, "
+                "OPENAI_API_KEY, GOOGLE_API_KEY, or OLLAMA_BASE_URL in the .env file "
+                "or export it as an environment variable."
             )
         return True
 

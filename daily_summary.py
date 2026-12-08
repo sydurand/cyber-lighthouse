@@ -9,7 +9,7 @@ from config import Config
 from logging_config import logger
 from database import Database
 from cache import get_cache
-from ai_client import get_ai_client
+from ai_client import get_ai_client_for_role
 from utils import send_teams_notification
 import feedparser
 
@@ -276,7 +276,7 @@ STRICT FORMATTING RULES:
     logger.info(f"Generating summary for {len(topics)} topics with AI provider...")
 
     try:
-        ai_client = get_ai_client(provider=Config.AI_PROVIDER_DAILY or None)
+        ai_client = get_ai_client_for_role("analysis")
         summary_text = ai_client.generate_content(
             prompt=super_prompt,
             system_instruction=system_instruction,
