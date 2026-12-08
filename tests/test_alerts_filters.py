@@ -8,6 +8,7 @@ Regression guards for two bugs found while redesigning the dashboard:
     instead of the filtered set.
 """
 import csv
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -362,6 +363,63 @@ class TestAlertsExport:
 
     def test_export_requires_a_principal(self, client):
         assert client.get("/api/export/alerts").status_code == 401
+
+
+class TestPendingAnalysis:
+    """An unanalysed article must be reported as pending, not given a fake summary."""
+
+    def add_pending(self, db, link="https://tests.test/unanalysed", title="New ransomware TTP report"):
+        db.add_article(source="S0", title=title, content=("detail " * 600), link=link,
+                       date="2026-12-08")
+        return db.get_article_id_by_link(link)
+
+    def test_no_fabricated_summary_in_the_payload(self, client, seeded_db):
+        self.add_pending(seeded_db)
+        data = get_alerts(client, limit=100)
+        payload = json.dumps(data)
+        assert "Pending analysis" not in payload
+        assert "chars of content available" not in payload
+
+    def test_pending_flag_and_null_analysis(self, client, seeded_db):
+        article_id = self.add_pending(seeded_db)
+        row = next(a for a in get_alerts(client, limit=100)["alerts"] if a["id"] == article_id)
+        assert row["analysis"] is None
+        assert row["analysis_pending"] is True
+
+    def test_analysed_rows_are_not_marked_pending(self, client):
+        rows = get_alerts(client, limit=100)["alerts"]
+        assert rows
+        assert all(not r["analysis_pending"] for r in rows)
+        assert all(r["analysis"] for r in rows)
+
+    def test_provisional_severity_is_not_persisted(self, client, seeded_db):
+        """Severity derived without an analysis must stay provisional: freezing it
+        would prevent a real analysis from correcting it later."""
+        article_id = self.add_pending(seeded_db, link="https://tests.test/nosev")
+        row = next(a for a in get_alerts(client, limit=100)["alerts"] if a["id"] == article_id)
+        assert row["severity"] in ("critical", "high", "medium", "low")
+        stored, _ = seeded_db.get_articles(article_id=article_id)
+        assert stored[0]["severity"] is None
+
+    def test_detail_endpoint_reports_pending_too(self, client, seeded_db):
+        article_id = self.add_pending(seeded_db, link="https://tests.test/detail-pending")
+        resp = client.get(f"/api/alerts/{article_id}", headers=KEYS)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["analysis"] is None and body["analysis_pending"] is True
+
+    def test_legacy_placeholder_row_counts_as_pending(self, client, seeded_db):
+        """Rows where the old placeholder got stored in the analysis column."""
+        article_id = self.add_pending(seeded_db, link="https://tests.test/legacy")
+        with seeded_db._get_connection() as conn:
+            conn.execute(
+                "UPDATE articles SET analysis = '[Pending analysis - 3492 chars of content available]' "
+                "WHERE id = ?", (article_id,))
+            conn.commit()
+
+        row = next(a for a in get_alerts(client, limit=100)["alerts"] if a["id"] == article_id)
+        assert row["analysis"] is None, "a stored placeholder must not be served as a summary"
+        assert row["analysis_pending"] is True
 
 
 class TestAuthenticationStillApplies:

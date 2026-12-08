@@ -1638,3 +1638,27 @@ def cluster_articles_with_embeddings(new_article: dict, existing_topics: list, t
         logger.error(f"Error in semantic clustering: {e}", exc_info=True)
         # Treat as new topic on error
         return (True, None)
+
+
+# This placeholder used to be fabricated by the alerts API when the AI analysis
+# was missing, and stored/displayed as if it were a real article summary.
+_LEGACY_ANALYSIS_PLACEHOLDER_RE = re.compile(r"^\[pending analysis", re.IGNORECASE)
+
+
+def get_stored_analysis(article: dict) -> str:
+    """Return an article's own AI analysis, or "" when it genuinely has none.
+
+    Empty values and the legacy "[Pending analysis - N chars…]" placeholder both
+    count as missing: that text was invented by the API, never produced by the
+    model, and treating it as an analysis made it show up as a summary and leak
+    into severity detection and tag extraction.
+    """
+    text = (article.get("analysis") or "").strip()
+    if not text or _LEGACY_ANALYSIS_PLACEHOLDER_RE.match(text):
+        return ""
+    return text
+
+
+def is_stored_placeholder_analysis(article: dict) -> bool:
+    """True when the analysis column holds the legacy fabricated placeholder."""
+    return bool(_LEGACY_ANALYSIS_PLACEHOLDER_RE.match((article.get("analysis") or "").strip()))

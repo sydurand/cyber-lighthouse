@@ -215,6 +215,26 @@ class Database:
                 except sqlite3.OperationalError as e:
                     logger.error(f"Migration backfill failed: {e}")
 
+                # Legacy rows: the alerts API used to write its own "[Pending
+                # analysis - N chars of content available]" text into the analysis
+                # column. That is not an analysis — it blocked re-queueing (the row
+                # looked non-empty), produced junk severity and polluted tags.
+                # Clear it so those articles are analysed for real; their severity
+                # goes back to NULL until a real analysis lands.
+                try:
+                    cursor.execute("""
+                        UPDATE articles
+                        SET analysis = NULL, severity = NULL,
+                            analysis_retry_count = 0, last_analysis_attempt = NULL
+                        WHERE analysis LIKE '[Pending analysis%'
+                    """)
+                    if cursor.rowcount > 0:
+                        logger.info(
+                            f"Migration: cleared {cursor.rowcount} fabricated analysis row(s) for re-analysis"
+                        )
+                except sqlite3.OperationalError as e:
+                    logger.error(f"Migration cleanup failed: {e}")
+
                 # Backfill severity for articles analysed before the column existed.
                 # detect_severity_with_ai() is pure text parsing (no AI/network call),
                 # so a single pass is cheap. Idempotent: it only touches rows where the
@@ -637,15 +657,24 @@ class Database:
     def get_articles_needing_analysis(self, limit: int = 10) -> list:
         """
         Get articles that are missing AI analysis, respecting retry counts and exponential backoff.
-        
+
+        Failed analyses keep being retried. The old ceiling of 5 attempts meant
+        that an article which missed its window during an AI outage or a rate
+        limit burst was abandoned permanently, and the dashboard showed a
+        placeholder instead of a summary for the rest of its life. The delay
+        still grows quadratically, capped at 12 hours, so the (much higher)
+        ceiling only protects against a genuinely poisonous article burning
+        quota on every cycle.
+
         Args:
             limit: Maximum number of articles to retrieve.
 
         Returns:
             List of article dicts ready for re-analysis.
         """
-        MAX_ANALYSIS_RETRIES = 5
+        MAX_ANALYSIS_RETRIES = 60
         ANALYSIS_RETRY_BACKOFF_SECONDS = 300  # 5 minutes base for exponential backoff
+        ANALYSIS_RETRY_MAX_DELAY_SECONDS = 12 * 3600  # never wait longer than half a day
 
         try:
             with self._get_connection() as conn:
@@ -669,13 +698,14 @@ class Database:
                                 last_analysis_attempt IS NULL
                                 OR
                                 STRFTIME('%s', 'now') - STRFTIME('%s', last_analysis_attempt)
-                                > (analysis_retry_count * analysis_retry_count + 1) * ?
+                                > MIN((analysis_retry_count * analysis_retry_count + 1) * ?, ?)
                               )
                         ORDER BY created_at DESC
                         LIMIT ?
                     )
                     RETURNING *
-                """, (MAX_ANALYSIS_RETRIES, ANALYSIS_RETRY_BACKOFF_SECONDS, limit))
+                """, (MAX_ANALYSIS_RETRIES, ANALYSIS_RETRY_BACKOFF_SECONDS,
+                      ANALYSIS_RETRY_MAX_DELAY_SECONDS, limit))
 
                 articles_to_retry = [dict(row) for row in cursor.fetchall()]
                 conn.commit()

@@ -368,7 +368,9 @@ class TestArticleSeverityColumn:
     def test_reopening_the_database_does_not_lose_severity(self, db, mock_config):
         db.add_article("Src", "Title", "content " * 20, "https://x.test/4", "2026-11-05")
         db.set_article_analysis("https://x.test/4", self.CRITICAL)
-        reopened = Database(db_file=mock_config.DATABASE_FILE)  # runs the migration again
+        # A real restart re-runs the migrations: they must not clobber stored data
+        Database._initialized_files.discard(mock_config.DATABASE_FILE)
+        reopened = Database(db_file=mock_config.DATABASE_FILE)
         assert self._severity_of(reopened, "https://x.test/4") == "critical"
 
 
@@ -443,3 +445,86 @@ class TestArticleQueries:
         assert len(rows) == 12
         assert all(r["tags"] for r in rows)
         assert {"id", "date", "tags"} <= set(rows[0])
+
+
+class TestAnalysisRetryPolicy:
+    """A transient AI failure must not abandon an article forever."""
+
+    @pytest.fixture
+    def db(self, mock_config):
+        with patch('database.Config', mock_config):
+            with patch('database.logger'):
+                yield Database(db_file=mock_config.DATABASE_FILE)
+
+    def _seed(self, db, link="https://retry.test/1"):
+        db.add_article("Src", "Ransomware title", "content " * 40, link, "2026-11-01")
+        return link
+
+    def _set_state(self, db, link, analysis, retries, attempted_seconds_ago=None):
+        """last_analysis_attempt is stored in UTC (CURRENT_TIMESTAMP), so compute
+        the backoff reference in UTC too."""
+        from datetime import datetime, timedelta, timezone
+        attempt = None
+        if attempted_seconds_ago is not None:
+            attempt = (datetime.now(timezone.utc) - timedelta(seconds=attempted_seconds_ago)
+                       ).strftime("%Y-%m-%d %H:%M:%S")
+        with sqlite3.connect(db.db_file) as conn:
+            conn.execute(
+                "UPDATE articles SET analysis = ?, analysis_retry_count = ?, "
+                "last_analysis_attempt = ? WHERE link = ?",
+                (analysis, retries, attempt, link),
+            )
+            conn.commit()
+
+    def test_row_stuck_at_the_old_ceiling_is_queued_again(self, db):
+        """5 attempts used to be terminal: rows frozen at 5 never got analysed."""
+        link = self._seed(db)
+        self._set_state(db, link, None, 5)
+        claimed = db.get_articles_needing_analysis(limit=10)
+        assert [a["link"] for a in claimed] == [link]
+        # the claim is atomic: a second call must not hand out the same row twice
+        assert db.get_articles_needing_analysis(limit=10) == []
+
+    def test_row_at_the_new_ceiling_is_skipped(self, db):
+        link = self._seed(db)
+        self._set_state(db, link, None, 60)
+        assert db.get_articles_needing_analysis(limit=10) == []
+
+    def test_backoff_delay_is_capped_not_exploding(self, db):
+        link = self._seed(db)
+        # retry 20 would mean ~40h with the quadratic curve; the cap is 12h
+        self._set_state(db, link, None, 20, attempted_seconds_ago=3600)
+        assert db.get_articles_needing_analysis(limit=10) == [], "still inside the 12h backoff"
+        self._set_state(db, link, None, 20, attempted_seconds_ago=13 * 3600)
+        assert len(db.get_articles_needing_analysis(limit=10)) == 1
+
+    def test_freshly_analysed_article_is_not_queued(self, db):
+        link = self._seed(db)
+        db.set_article_analysis(link, "ALERT: Critical CVSS 9.8 ransomware")
+        assert db.get_articles_needing_analysis(limit=10) == []
+
+    def test_startup_migration_clears_fabricated_analysis(self, mock_config):
+        """The placeholder this API used to store must be reset, not displayed."""
+        with patch('database.Config', mock_config):
+            with patch('database.logger'):
+                db = Database(db_file=mock_config.DATABASE_FILE)
+                link = self._seed(db, "https://retry.test/legacy")
+                with sqlite3.connect(db.db_file) as conn:
+                    conn.execute(
+                        "UPDATE articles SET analysis = ?, severity = 'medium', "
+                        "analysis_retry_count = 5 WHERE link = ?",
+                        ("[Pending analysis - 3492 chars of content available]", link))
+                    conn.commit()
+
+                # Simulate a restart: Database memoizes which files already ran
+                # their migrations in this process (Database._initialized_files).
+                Database._initialized_files.discard(mock_config.DATABASE_FILE)
+                Database(db_file=mock_config.DATABASE_FILE)
+
+                with sqlite3.connect(db.db_file) as conn:
+                    row = conn.execute(
+                        "SELECT analysis, severity, analysis_retry_count FROM articles "
+                        "WHERE link = ?", (link,)).fetchone()
+        assert row[0] is None, "fabricated analysis must be cleared"
+        assert row[1] is None, "the severity derived from it must not survive"
+        assert row[2] == 0, "the give-up counter must be reset so the row is retried"

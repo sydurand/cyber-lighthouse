@@ -11,6 +11,7 @@ from logging_config import logger
 from utils import (
     get_trending_tags,
     get_article_tags_with_fallback,
+    get_stored_analysis,
 )
 from export_utils import detect_severity_with_ai
 from config import Config
@@ -115,12 +116,8 @@ def get_alerts(
             title = article.get("title", "")
             content = article.get("content", "")
 
-            display_analysis = article.get("analysis", "")
-            if not display_analysis:
-                display_analysis = cache.get_analysis(title, content)
-
-            if not display_analysis:
-                display_analysis = f"[Pending analysis - {len(content)} chars of content available]"
+            display_analysis = get_stored_analysis(article) or cache.get_analysis(title, content)
+            analysis_pending = not display_analysis
 
             article_id = article.get("id", 0)
             tags = get_article_tags_with_fallback(article_id, title, display_analysis, content, db=db)
@@ -139,12 +136,13 @@ def get_alerts(
                     if s["id"] != article_id
                 ]
 
-            # Severity is stored with the analysis; derive and persist it for the
-            # legacy rows that predate the column so filters stop missing them.
+            # Severity is stored with the analysis. Rows without one are derived
+            # from the title/tags only — and stay unpersisted, so a later real
+            # analysis replaces the provisional value instead of freezing it.
             alert_severity = article.get("severity")
             if not alert_severity:
-                alert_severity = detect_severity_with_ai(display_analysis or "", title, tags)
-                if article.get("analysis"):
+                alert_severity = detect_severity_with_ai(display_analysis, title, tags)
+                if display_analysis:
                     db.set_article_severity(article_id, alert_severity)
 
             alert = AlertResponse(
@@ -153,7 +151,8 @@ def get_alerts(
                 title=title,
                 link=article.get("link", ""),
                 date=article.get("date", ""),
-                analysis=display_analysis,
+                analysis=display_analysis or None,
+                analysis_pending=analysis_pending,
                 tags=tags,
                 severity=alert_severity,
                 topic_sources=topic_sources,
@@ -232,17 +231,15 @@ def get_alert(alert_id: int) -> AlertResponse:
 
         title = article.get("title", "")
         content = article.get("content", "")
-        display_analysis = article.get("analysis") or cache.get_analysis(title, content)
-
-        if not display_analysis:
-            display_analysis = f"[Pending analysis - {len(content)} chars of content available]"
+        display_analysis = get_stored_analysis(article) or cache.get_analysis(title, content)
+        analysis_pending = not display_analysis
 
         tags = get_article_tags_with_fallback(article.get("id", 0), title, display_analysis, content, db=db)
 
         alert_severity = article.get("severity")
         if not alert_severity:
-            alert_severity = detect_severity_with_ai(display_analysis or "", title, tags)
-            if article.get("analysis"):
+            alert_severity = detect_severity_with_ai(display_analysis, title, tags)
+            if display_analysis:
                 db.set_article_severity(article.get("id", 0), alert_severity)
 
         topic_sources = db.get_topic_siblings(
@@ -257,7 +254,8 @@ def get_alert(alert_id: int) -> AlertResponse:
             title=title,
             link=article.get("link", ""),
             date=article.get("date", ""),
-            analysis=display_analysis,
+            analysis=display_analysis or None,
+            analysis_pending=analysis_pending,
             tags=tags,
             severity=alert_severity,
             topic_sources=topic_sources,

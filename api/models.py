@@ -42,6 +42,11 @@ class AlertResponse(ArticleBase):
 
     timestamp: datetime = Field(default_factory=datetime.now)
     topic_sources: List[TopicSource] = Field(default_factory=list, description="Related articles from same trending topic")
+    analysis_pending: bool = Field(
+        default=False,
+        description="True when the AI analysis has not run yet: analysis is then null "
+                    "instead of a placeholder pretending to be a summary"
+    )
 
 
 class ReportResponse(BaseModel):

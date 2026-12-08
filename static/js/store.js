@@ -347,10 +347,14 @@ export async function reanalyzeAlert(alert) {
   try {
     const result = await apiClient.reanalyzeAlert(alert.id);
     const row = state.alerts.rows.find((a) => a.id === alert.id);
-    if (row) Object.assign(row, { analysis: result.analysis, severity: result.severity, tags: result.tags });
+    if (row) Object.assign(row, {
+      analysis: result.analysis, severity: result.severity, tags: result.tags,
+      analysis_pending: false,
+    });
     if (state.detail.alert && state.detail.alert.id === alert.id) {
       Object.assign(state.detail.alert, {
         analysis: result.analysis, severity: result.severity, tags: result.tags,
+        analysis_pending: false,
       });
     }
     // Severity may have moved: badges and filters need a re-read

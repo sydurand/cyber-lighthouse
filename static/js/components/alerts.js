@@ -184,6 +184,11 @@ const AlertRow = {
                 class="badge border-amber-500/30 bg-amber-500/10 text-amber-300">
             <i class="fas fa-layer-group"></i>{{ alert.topic_sources.length + 1 }}
           </span>
+          <span v-if="alert.analysis_pending"
+                class="badge border-yellow-500/30 bg-yellow-500/10 text-yellow-300"
+                title="The AI analysis has not run for this article yet">
+            <i class="fas fa-hourglass-half"></i>awaiting analysis
+          </span>
           <span v-for="tag in (alert.tags || []).slice(0, 2)" :key="tag"
                 class="badge border-slate-700 bg-slate-800 text-slate-400">{{ tag }}</span>
         </span>
@@ -236,7 +241,12 @@ const AlertDetail = {
 
         <div class="card p-3">
           <p class="card-title mb-2">Analysis</p>
-          <div class="markdown-content" v-html="renderAlertAnalysis(alert.analysis)"></div>
+          <div v-if="alert.analysis_pending" class="pending-analysis">
+            <i class="fas fa-hourglass-half"></i>
+            <span>No AI analysis yet for this article. Use Re-analyze to run it now,
+                  or wait for the next collector cycle.</span>
+          </div>
+          <div v-else class="markdown-content" v-html="renderAlertAnalysis(alert.analysis)"></div>
         </div>
 
         <div v-if="alert.topic_sources && alert.topic_sources.length" class="card p-3">

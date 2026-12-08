@@ -5,6 +5,7 @@ from fastapi import APIRouter, Query, HTTPException
 from database import Database
 from cache import get_cache
 from logging_config import logger
+from utils import get_stored_analysis
 from .models import ArticlesListResponse, ArticleResponse
 
 router = APIRouter(prefix="/api", tags=["articles"])
@@ -75,7 +76,7 @@ def search_articles(
 
         article_responses = []
         for article in articles:
-            analysis = article.get("analysis") or cache.get_analysis(
+            analysis = get_stored_analysis(article) or cache.get_analysis(
                 article.get("title", ""), article.get("content", "")
             )
             tags = _article_tags(article, db)
