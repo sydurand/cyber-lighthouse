@@ -261,7 +261,13 @@ class AIClient:
                 return result["choices"][0]["message"]["content"]
 
             except requests.exceptions.RequestException as e:
-                logger.error(f"{provider_label} API error (attempt {attempt + 1}): {e}")
+                # raise_for_status() alone hides the provider's actual error
+                # message (e.g. "model not found" on a 404) — log the body too
+                body_snippet = ""
+                failed_resp = getattr(e, "response", None)
+                if failed_resp is not None:
+                    body_snippet = f" | response body: {failed_resp.text[:300]}"
+                logger.error(f"{provider_label} API error (attempt {attempt + 1}): {e}{body_snippet}")
                 if attempt == max_retries - 1:
                     raise
                 time.sleep(retry_delay * (2 ** attempt))

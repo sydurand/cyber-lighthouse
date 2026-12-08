@@ -17,7 +17,8 @@ from optimization import (
 from utils import (
     retry_with_backoff, validate_rss_article, extract_article_content, sanitize_title,
     fetch_full_article_content, send_teams_notification, cluster_articles_with_embeddings,
-    get_embedding_model, is_podcast_article, is_relevant_security_article
+    get_embedding_model, is_podcast_article, is_relevant_security_article,
+    BROWSER_USER_AGENT,
 )
 
 # Initialize AI client with the configured 'analysis' role provider/model
@@ -49,7 +50,8 @@ def fetch_rss_feed(source: str, url: str) -> list:
     # previously defined but never applied — feedparser on a URL hangs
     # indefinitely on a silent server).
     try:
-        body = safe_get(url, timeout=Config.RSS_TIMEOUT, max_bytes=10 * 1024 * 1024)
+        body = safe_get(url, timeout=Config.RSS_TIMEOUT, max_bytes=10 * 1024 * 1024,
+                        headers={"User-Agent": BROWSER_USER_AGENT})
     except ValueError as e:
         # URL rejected by SSRF policy — not retryable, propagate immediately
         # (retrying a policy rejection only burns time and log space)

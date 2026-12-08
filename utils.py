@@ -62,6 +62,12 @@ def is_safe_external_url(url: str) -> bool:
     return True
 
 
+# Realistic browser User-Agent: several security feeds (e.g. BleepingComputer)
+# sit behind Cloudflare, which answers 403 to the default python-requests UA.
+BROWSER_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) "
+                      "Gecko/20100101 Firefox/132.0")
+
+
 def safe_get(url: str, timeout: int = 30, max_bytes: int = 5 * 1024 * 1024,
              headers: dict = None, max_redirects: int = 5) -> bytes:
     """

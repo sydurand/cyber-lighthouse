@@ -70,10 +70,11 @@ def fetch_cisa_context():
     """Fetches the latest CISA Known Exploited Vulnerabilities context."""
     logger.info("Fetching CISA context...")
     try:
-        from utils import safe_get
+        from utils import safe_get, BROWSER_USER_AGENT
         # Explicit timeout + SSRF/size guard (feedparser on a bare URL had none)
         body = safe_get(Config.CISA_KEV_URL, timeout=Config.RSS_TIMEOUT,
-                        max_bytes=20 * 1024 * 1024)
+                        max_bytes=20 * 1024 * 1024,
+                        headers={"User-Agent": BROWSER_USER_AGENT})
         feed = feedparser.parse(body)
         entries = feed.entries[:15] if hasattr(feed, 'entries') else []
         cisa_summary = "\n".join([
