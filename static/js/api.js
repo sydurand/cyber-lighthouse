@@ -1,10 +1,14 @@
 /**
- * API Client for Cyber-Lighthouse Dashboard
+ * API client for the Cyber-Lighthouse dashboard.
+ *
+ * Loaded as an ES module by app.js; also exposed as window.apiClient so the
+ * console (and any older snippet) can call it directly.
  */
 
 // Only allow http(s) links from the API in href bindings — scraped article
 // links are external input and could be javascript:/data: URLs.
 const SAFE_URL_RE = /^https?:\/\//i;
+
 function sanitizeLinks(value) {
   if (Array.isArray(value)) {
     value.forEach(sanitizeLinks);
@@ -23,14 +27,29 @@ function sanitizeLinks(value) {
   return value;
 }
 
+/** Build a query string, dropping empty values so filters stay absent. */
+function toQuery(params) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === "") continue;
+    if (Array.isArray(value)) {
+      if (value.length) search.set(key, value.join(","));
+      continue;
+    }
+    search.set(key, value);
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : "";
+}
+
 class APIClient {
   constructor(baseURL = "/api") {
     this.baseURL = baseURL;
   }
 
   /**
-   * Get the API key (set via ?api_key= in the URL, localStorage, or prompt)
-   * Legacy machine access — the dashboard itself uses session cookies.
+   * Optional machine key (?api_key= in the URL, or localStorage). The dashboard
+   * itself authenticates with the HttpOnly session cookie.
    */
   getApiKey() {
     let key = localStorage.getItem("lighthouse_api_key") || "";
@@ -44,9 +63,6 @@ class APIClient {
     return key;
   }
 
-  /**
-   * Generic fetch wrapper with error handling
-   */
   async fetch(endpoint, options = {}) {
     try {
       const headers = {
@@ -66,7 +82,6 @@ class APIClient {
       });
 
       if (response.status === 401 && !endpoint.startsWith("/auth/")) {
-        // Session expired/invalid: let the app switch back to the login screen
         window.dispatchEvent(new CustomEvent("clh:unauthorized"));
         throw new Error("Unauthorized — please sign in");
       }
@@ -80,7 +95,9 @@ class APIClient {
 
       if (!response.ok) {
         const errBody = await response.json().catch(() => ({}));
-        throw new Error(errBody.detail || errBody.error || `HTTP error! status: ${response.status}`);
+        throw new Error(
+          errBody.detail || errBody.error || `HTTP error! status: ${response.status}`
+        );
       }
 
       const data = await response.json();
@@ -92,92 +109,98 @@ class APIClient {
     }
   }
 
-  /**
-   * Get latest alerts
-   */
-  async getAlerts(limit = 20, offset = 0) {
-    return this.fetch(`/alerts?limit=${limit}&offset=${offset}`);
-  }
+  // ==================== Alerts ====================
 
   /**
-   * Get synthesis reports
+   * One page of alerts. Every filter is applied by the server, so total_count
+   * describes the whole filtered set and paging stays coherent.
+   *
+   * @param {object} options {limit, offset, severity, search, sources, tag,
+   *                          dateFrom, dateTo, deduplicate}
    */
-  async getReports(limit = 10, days = 7) {
-    return this.fetch(`/reports?limit=${limit}&days=${days}`);
-  }
-
-  /**
-   * Get statistics
-   */
-  async getStatistics() {
-    return this.fetch("/stats");
-  }
-
-  /**
-   * Search and filter articles
-   */
-  async searchArticles(options = {}) {
-    const params = new URLSearchParams({
-      limit: options.limit || 20,
-      offset: options.offset || 0,
-      ...(options.search && { search: options.search }),
-      ...(options.sources && options.sources.length > 0 && { source: options.sources.join(",") }),
-      ...(options.tag && { tag: options.tag }),
-      ...(options.date_from && { date_from: options.date_from }),
-      ...(options.date_to && { date_to: options.date_to }),
+  async getAlerts(options = {}) {
+    const qs = toQuery({
+      limit: options.limit ?? 20,
+      offset: options.offset ?? 0,
+      severity: options.severity,
+      search: options.search,
+      source: options.sources && options.sources.length ? options.sources.join(",") : "",
+      tag: options.tag,
+      date_from: options.dateFrom,
+      date_to: options.dateTo,
+      deduplicate: options.deduplicate ? "true" : "",
     });
-
-    return this.fetch(`/articles?${params.toString()}`);
+    return this.fetch(`/alerts${qs}`);
   }
 
-  /**
-   * Get system status
-   */
-  async getSystemStatus() {
-    return this.fetch("/system");
+  /** Full alert with its trending-topic sources (detail panel). */
+  async getAlert(alertId) {
+    return this.fetch(`/alerts/${alertId}`);
   }
 
-  /**
-   * Re-analyze an alert with AI
-   */
+  /** Re-analyze an alert with AI. */
   async reanalyzeAlert(alertId) {
     return this.fetch(`/alerts/${alertId}/reanalyze`, { method: "POST" });
   }
 
-  /**
-   * Re-cluster all unclustered articles
-   */
+  // ==================== Articles / stats ====================
+
+  async searchArticles(options = {}) {
+    const qs = toQuery({
+      limit: options.limit ?? 20,
+      offset: options.offset ?? 0,
+      search: options.search,
+      source: options.sources && options.sources.length ? options.sources.join(",") : "",
+      tag: options.tag,
+      severity: options.severity,
+      date_from: options.dateFrom,
+      date_to: options.dateTo,
+    });
+    return this.fetch(`/articles${qs}`);
+  }
+
+  async getStatistics() {
+    return this.fetch("/stats");
+  }
+
+  async getSystemStatus() {
+    return this.fetch("/system");
+  }
+
+  // ==================== Reports ====================
+
+  async getReports(limit = 30, days = 90) {
+    return this.fetch(`/reports?limit=${limit}&days=${days}`);
+  }
+
+  async getReportToc(index) {
+    return this.fetch(`/reports/${index}/toc`);
+  }
+
+  // ==================== Topics / clustering ====================
+
   async reclusterTopics() {
     return this.fetch("/topics/recluster", { method: "POST" });
   }
 
-  /**
-   * Get real-time progress of re-clustering operation
-   */
   async getReclusterProgress() {
     return this.fetch("/topics/recluster/progress");
   }
 
-  /**
-   * Get all RSS feeds
-   */
+  async getTopics(limit = 50) {
+    return this.fetch(`/topics?limit=${limit}`);
+  }
+
+  // ==================== RSS feeds ====================
+
   async getRssFeeds() {
     return this.fetch("/settings/feeds");
   }
 
-  /**
-   * Add a new RSS feed
-   */
   async addRssFeed(feed) {
-    return this.fetch("/settings/feeds", {
-      method: "POST",
-      body: JSON.stringify(feed),
-    });
+    return this.fetch("/settings/feeds", { method: "POST", body: JSON.stringify(feed) });
   }
 
-  /**
-   * Update an RSS feed
-   */
   async updateRssFeed(feedName, feed) {
     return this.fetch(`/settings/feeds/${encodeURIComponent(feedName)}`, {
       method: "PUT",
@@ -185,88 +208,70 @@ class APIClient {
     });
   }
 
-  /**
-   * Delete an RSS feed
-   */
   async deleteRssFeed(feedName) {
-    return this.fetch(`/settings/feeds/${encodeURIComponent(feedName)}`, {
-      method: "DELETE",
-    });
+    return this.fetch(`/settings/feeds/${encodeURIComponent(feedName)}`, { method: "DELETE" });
   }
 
-  /**
-   * Headers incl. the API key when configured
-   */
+  // ==================== Tasks ====================
+
+  async getTaskStatus() {
+    return this.fetch("/tasks");
+  }
+
+  async triggerTask(task) {
+    return this.fetch("/tasks/trigger", { method: "POST", body: JSON.stringify({ task }) });
+  }
+
+  async getVersion() {
+    return this.fetch("/version");
+  }
+
+  // ==================== Downloads ====================
+
+  /** Headers incl. the API key when configured. */
   authHeaders(extra = {}) {
     const headers = { ...extra };
     const apiKey = this.getApiKey();
-    if (apiKey) {
-      headers["X-API-Key"] = apiKey;
-    }
+    if (apiKey) headers["X-API-Key"] = apiKey;
     return headers;
   }
 
   /**
-   * Export alerts
+   * Download a file endpoint. Filters are forwarded so the export matches what
+   * the alert list currently shows.
    */
-  async exportAlerts(format = "markdown", limit = 100) {
-    const response = await fetch(`${this.baseURL}/export/alerts?format=${format}&limit=${limit}`, {
-      headers: this.authHeaders(),
-      credentials: "same-origin",
+  async download(endpoint, options = {}) {
+    const qs = toQuery({
+      format: options.format,
+      limit: options.limit,
+      severity: options.severity,
+      search: options.search,
+      source: options.sources && options.sources.length ? options.sources.join(",") : "",
+      tag: options.tag,
+      date_from: options.dateFrom,
+      date_to: options.dateTo,
     });
-    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-
-    const content = await response.text();
-    const disposition = response.headers.get("Content-Disposition") || "";
-    const filenameMatch = disposition.match(/filename="?([^";]+)"?/);
-    const filename = filenameMatch ? filenameMatch[1] : `alerts.${format === "csv" ? "csv" : "md"}`;
-
-    return { content, filename };
-  }
-
-  /**
-   * Export report
-   */
-  async exportReport(index, format = "markdown") {
-    const response = await fetch(`${this.baseURL}/export/report/${index}?format=${format}`, {
+    const response = await fetch(`${this.baseURL}${endpoint}${qs}`, {
       headers: this.authHeaders(),
       credentials: "same-origin",
     });
     if (!response.ok) {
       const error = await response.json().catch(() => ({ detail: "Export failed" }));
-      return { error: error.detail || "Export failed" };
+      throw new Error(error.detail || `HTTP error! status: ${response.status}`);
     }
 
     const content = await response.text();
     const disposition = response.headers.get("Content-Disposition") || "";
-    const filenameMatch = disposition.match(/filename="?([^";]+)"?/);
-    const filename = filenameMatch ? filenameMatch[1] : `report_${index}.md`;
-
-    return { content, filename };
+    const match = disposition.match(/filename="?([^";]+)"?/);
+    return { content, filename: match ? match[1] : "export.txt" };
   }
 
-  /**
-   * Get background task status
-   */
-  async getTaskStatus() {
-    return this.fetch("/tasks");
+  async exportAlerts(format = "markdown", limit = 100, filters = {}) {
+    return this.download("/export/alerts", { format, limit, ...filters });
   }
 
-  /**
-   * Trigger a background task manually
-   */
-  async triggerTask(task) {
-    return this.fetch("/tasks/trigger", {
-      method: "POST",
-      body: JSON.stringify({ task }),
-    });
-  }
-
-  /**
-   * Get application version
-   */
-  async getVersion() {
-    return this.fetch("/version");
+  async exportReport(index, format = "markdown") {
+    return this.download(`/export/report/${index}`, { format });
   }
 
   // ==================== Authentication ====================
@@ -293,7 +298,10 @@ class APIClient {
   async changePassword(currentPassword, newPassword) {
     return this.fetch("/auth/password", {
       method: "POST",
-      body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+      body: JSON.stringify({
+        current_password: currentPassword,
+        new_password: newPassword,
+      }),
     });
   }
 
@@ -308,7 +316,10 @@ class APIClient {
   }
 
   async updateUser(userId, payload) {
-    return this.fetch(`/admin/users/${userId}`, { method: "PUT", body: JSON.stringify(payload) });
+    return this.fetch(`/admin/users/${userId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
   }
 
   async resetUserPassword(userId) {
@@ -330,7 +341,10 @@ class APIClient {
   }
 
   async updateApiKey(keyId, payload) {
-    return this.fetch(`/admin/api-keys/${keyId}`, { method: "PUT", body: JSON.stringify(payload) });
+    return this.fetch(`/admin/api-keys/${keyId}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
   }
 
   async deleteApiKey(keyId) {
@@ -338,5 +352,5 @@ class APIClient {
   }
 }
 
-// Export for Vue
-const apiClient = new APIClient();
+export const apiClient = new APIClient();
+window.apiClient = apiClient;

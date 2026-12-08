@@ -14,7 +14,7 @@ Real-time threat intelligence monitoring with semantic clustering, AI-driven ana
 - **AI analysis** — Gemini threat assessment (alert, impact, tags)
 - **Teams integration** — Real-time notifications for new topics
 - **Daily synthesis** — Executive reports with CISA correlation, archived to `reports/`
-- **Web dashboard** — FastAPI UI at `http://localhost:8000`, frontend self-hosted (Font Awesome, Vue, Chart.js, markdown-it vendored under `static/vendor/`; Tailwind loaded from `cdn.tailwindcss.com`)
+- **Web dashboard** — FastAPI UI at `http://localhost:8000`: grouped side-rail navigation, dense alert triage list with a detail drawer, dashboard KPIs, reports reader, history search and admin screens (Font Awesome, Vue, Chart.js, markdown-it vendored under `static/vendor/`; Tailwind loaded from `cdn.tailwindcss.com`)
 - **Authentication** — Login-protected dashboard with `user`/`admin` roles, session cookies, admin-managed API keys
 
 ## Quick Start
@@ -175,16 +175,56 @@ RSS Feeds → Scrape → AI Analysis → Topic Clustering → Teams Notification
 
 | Module | Routes |
 |--------|--------|
-| `api/alerts.py` | `/api/alerts`, `/api/alerts/{id}` |
+| `api/alerts.py` | `/api/alerts`, `/api/alerts/{id}`, `/api/alerts/{id}/reanalyze` |
 | `api/articles.py` | `/api/articles` (search & filter) |
 | `api/reports.py` | `/api/reports`, `/api/reports/{index}/toc`, `/api/export/report` |
 | `api/tags_routes.py` | `/api/tags`, `/api/tags/suggestions/*` |
 | `api/topics.py` | `/api/topics` (paginated) |
 | `api/system.py` | `/api/stats`, `/api/system`, `/api/version`, `/api/export/alerts` |
 
+### Filtering and pagination
+
+`/api/alerts` and `/api/articles` filter, order and paginate **in SQL**, so
+`total_count` describes the whole matching set and `offset` pages through it:
+
+| Parameter | Effect |
+|---|---|
+| `limit`, `offset` | page window (applied once, in the query) |
+| `severity` | `critical`, `high`, `medium` or `low` — reads the stored column |
+| `search` | case-insensitive substring on title, analysis or content |
+| `source` | comma-separated list of sources |
+| `tag` | substring matched against the stored tags |
+| `date_from`, `date_to` | publication date range (`YYYY-MM-DD`) |
+| `deduplicate` | AI grouping of near-duplicate alerts (alerts only) |
+
+`/api/alerts` also returns `filter_stats.severity_counts` (per-severity totals
+for the whole filtered set, not the page) and `filter_stats.trending_tags`.
+The trending ordering is applied in SQL: articles belonging to a trending topic
+are ranked by that topic's latest article date across pages.
+
+### Frontend
+
+No bundler: `static/index.html` loads the vendored libraries and one ES module
+entry point (`static/js/app.js`), which imports the rest.
+
+| File | Role |
+|---|---|
+| `js/app.js` | entry point: routing (`#/alerts`, `#/admin-users`, …), auth gate, view composition |
+| `js/store.js` | shared reactive state and per-view loading (each screen fetches only what it shows) |
+| `js/api.js` | HTTP client: session cookie, API key header, CSRF header, 401/password-change events |
+| `js/ui.js` | severity map, date/uptime formatting, click-outside, primitives (badges, drawer, modal, pagination, toasts) |
+| `js/markdown.js` | alert/report rendering — always escaped, `html: false` (untrusted AI and feed content) |
+| `js/components/` | `shell` (rail, top bar), `auth`, `alerts`, `dashboard`, `reports`, `history`, `admin` |
+| `css/style.css` | design tokens and component classes (flat surfaces, one amber accent) |
+
 ## Database
 
 SQLite with three tables: `articles`, `topics`, `article_topics`. Embeddings stored as serialized NumPy arrays for semantic similarity matching.
+
+`articles.severity` holds the severity derived from the analysis (`critical` /
+`high` / `medium` / `low`), written when the analysis is stored and backfilled
+once for rows that predate the column. Storing it is what makes severity
+filtering, badge counts and pagination possible in SQL.
 
 ## Trending Topics & Lifecycle
 
