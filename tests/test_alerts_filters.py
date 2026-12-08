@@ -322,6 +322,17 @@ class TestStatsSeverity:
         for severity, count in stats.items():
             assert get_alerts(client, severity=severity, limit=100)["total_count"] == count
 
+    def test_stats_expose_the_analysis_backlog(self, client, seeded_db):
+        """So the recovery loop's backlog is visible without querying SQLite."""
+        body = client.get("/api/stats", headers=KEYS).json()
+        assert body["pending_analysis_articles"] == 0
+        assert body["stalled_analysis_articles"] == 0
+
+        seeded_db.add_article("S0", "Unanalysed", "body " * 30,
+                              "https://tests.test/backlog", "2026-12-08")
+        body = client.get("/api/stats", headers=KEYS).json()
+        assert body["pending_analysis_articles"] == 1
+
 
 class TestAlertsExport:
     """The dashboard tells users the export follows the active filters."""

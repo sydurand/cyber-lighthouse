@@ -103,6 +103,8 @@ def get_statistics() -> StatisticsResponse:
             api_calls_made=api_calls_recent,
             api_calls_saved=total_cached,
             severity_counts=db.get_severity_counts(),
+            pending_analysis_articles=totals["pending_analysis_articles"],
+            stalled_analysis_articles=totals["stalled_analysis_articles"],
         )
 
     except Exception as e:

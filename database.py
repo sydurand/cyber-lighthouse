@@ -23,6 +23,25 @@ def _like_pattern(value: str) -> str:
     return f"%{escaped}%"
 
 
+class AnalysisRetryPolicy:
+    """Single definition of the background analysis-retry rules.
+
+    Articles whose AI analysis failed are retried by the scheduler's recovery
+    loop (real_time.reprocess_failed_analyses). The delay grows quadratically
+    per attempt and is capped, and only after MAX_RETRIES is a row considered
+    unrecoverable — the previous ceiling of 5 meant a single AI outage during an
+    article's window abandoned it permanently.
+
+    Keep get_articles_needing_analysis and the pending/stalled counters reading
+    these values instead of hardcoding them again.
+    """
+
+    MAX_RETRIES = 60
+    BACKOFF_SECONDS = 300            # 5 minutes base
+    MAX_DELAY_SECONDS = 12 * 3600    # never wait longer than half a day
+    BATCH_LIMIT = 10                 # analyses per cycle, to respect the quota
+
+
 class Database:
     """SQLite database manager for articles."""
 
@@ -654,7 +673,7 @@ class Database:
             logger.error(f"Error retrieving unprocessed articles: {e}")
             return []
 
-    def get_articles_needing_analysis(self, limit: int = 10) -> list:
+    def get_articles_needing_analysis(self, limit: int = AnalysisRetryPolicy.BATCH_LIMIT) -> list:
         """
         Get articles that are missing AI analysis, respecting retry counts and exponential backoff.
 
@@ -672,9 +691,9 @@ class Database:
         Returns:
             List of article dicts ready for re-analysis.
         """
-        MAX_ANALYSIS_RETRIES = 60
-        ANALYSIS_RETRY_BACKOFF_SECONDS = 300  # 5 minutes base for exponential backoff
-        ANALYSIS_RETRY_MAX_DELAY_SECONDS = 12 * 3600  # never wait longer than half a day
+        MAX_ANALYSIS_RETRIES = AnalysisRetryPolicy.MAX_RETRIES
+        ANALYSIS_RETRY_BACKOFF_SECONDS = AnalysisRetryPolicy.BACKOFF_SECONDS
+        ANALYSIS_RETRY_MAX_DELAY_SECONDS = AnalysisRetryPolicy.MAX_DELAY_SECONDS
 
         try:
             with self._get_connection() as conn:
@@ -1037,9 +1056,14 @@ class Database:
                               SUM(CASE WHEN date >= ? THEN 1 ELSE 0 END),
                               SUM(CASE WHEN processed_for_daily = 0 THEN 1 ELSE 0 END),
                               SUM(CASE WHEN severity = 'critical' THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END)
+                              SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN analysis IS NULL OR TRIM(analysis) = ''
+                                         OR analysis LIKE '[Pending%' THEN 1 ELSE 0 END),
+                              SUM(CASE WHEN (analysis IS NULL OR TRIM(analysis) = ''
+                                              OR analysis LIKE '[Pending%')
+                                        AND analysis_retry_count >= ? THEN 1 ELSE 0 END)
                        FROM articles""",
-                    (today or "", week_start or ""),
+                    (today or "", week_start or "", AnalysisRetryPolicy.MAX_RETRIES),
                 )
                 row = cursor.fetchone()
             total = row[0] or 0
@@ -1051,6 +1075,9 @@ class Database:
                 "processed_articles": total - (row[3] or 0),
                 "critical_articles": row[4] or 0,
                 "high_articles": row[5] or 0,
+                # Visibility for the recovery loop: waiting, and out-of-attempts
+                "pending_analysis_articles": row[6] or 0,
+                "stalled_analysis_articles": row[7] or 0,
             }
         except sqlite3.Error as e:
             logger.error(f"Error aggregating article totals: {e}")
@@ -1058,6 +1085,7 @@ class Database:
                 "total_articles": 0, "articles_today": 0, "articles_this_week": 0,
                 "processed_articles": 0, "unprocessed_articles": 0,
                 "critical_articles": 0, "high_articles": 0,
+                "pending_analysis_articles": 0, "stalled_analysis_articles": 0,
             }
 
     def get_latest_unprocessed_date(self) -> Optional[str]:

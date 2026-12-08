@@ -9,7 +9,7 @@ import {
 } from "../store.js";
 import {
   SEVERITIES, severityMeta, threatLevel, timeAgo, formatUptime, formatDateTime,
-  KpiCard, EmptyState,
+  KpiCard, EmptyState, BACKGROUND_TASKS,
 } from "../ui.js";
 
 const { computed, onMounted, onBeforeUnmount, nextTick, watch } = Vue;
@@ -132,6 +132,7 @@ export const DashboardView = {
       state, isAdmin, totals, counts7d, total7d, threat, barWidth, tagRows,
       trending, maxTag, SEVERITIES, severityMeta, timeAgo, formatUptime,
       formatDateTime, filterBySeverity, filterByTag, triggerTask, go, loadDashboard,
+      BACKGROUND_TASKS,
     };
   },
   template: `
@@ -235,28 +236,35 @@ export const DashboardView = {
             </div>
             <div v-if="!state.tasks" class="text-xs text-slate-500">Loading scheduler…</div>
             <div v-else class="space-y-3">
-              <div v-for="task in [['realtime', 'Real-time monitoring'], ['daily_summary', 'Daily summary']]"
-                   :key="task[0]" class="flex items-center justify-between gap-2 text-xs">
+              <div v-for="task in BACKGROUND_TASKS"
+                   :key="task.key" class="flex items-center justify-between gap-2 text-xs">
                 <div>
-                  <p class="text-slate-300">{{ task[1] }}</p>
+                  <p class="text-slate-300">{{ task.label }}</p>
                   <p class="text-slate-500">
-                    last {{ timeAgo(state.tasks[task[0]] && state.tasks[task[0]].last_run) }}
+                    last {{ timeAgo(state.tasks[task.key] && state.tasks[task.key].last_run) }}
                   </p>
                 </div>
                 <span class="badge"
                       :class="{
-                        'border-cyan-500/40 bg-cyan-500/10 text-cyan-300': state.tasks[task[0]] && state.tasks[task[0]].last_result === 'running',
-                        'border-emerald-500/40 bg-emerald-500/10 text-emerald-300': state.tasks[task[0]] && state.tasks[task[0]].last_result === 'success',
-                        'border-red-500/40 bg-red-500/10 text-red-300': state.tasks[task[0]] && state.tasks[task[0]].last_result === 'error',
-                        'border-slate-700 bg-slate-800 text-slate-400': !state.tasks[task[0]] || !['running','success','error'].includes(state.tasks[task[0]].last_result)
+                        'border-cyan-500/40 bg-cyan-500/10 text-cyan-300': state.tasks[task.key] && state.tasks[task.key].last_result === 'running',
+                        'border-emerald-500/40 bg-emerald-500/10 text-emerald-300': state.tasks[task.key] && state.tasks[task.key].last_result === 'success',
+                        'border-red-500/40 bg-red-500/10 text-red-300': state.tasks[task.key] && state.tasks[task.key].last_result === 'error',
+                        'border-slate-700 bg-slate-800 text-slate-400': !state.tasks[task.key] || !['running','success','error'].includes(state.tasks[task.key].last_result)
                       }">
-                  {{ (state.tasks[task[0]] && state.tasks[task[0]].last_result) || 'waiting' }}
+                  {{ (state.tasks[task.key] && state.tasks[task.key].last_result) || 'waiting' }}
                 </span>
-                <button class="btn btn-sm" :disabled="state.busy['task-' + task[0]]"
-                        @click="triggerTask(task[0])">
-                  <i class="fas" :class="state.busy['task-' + task[0]] ? 'fa-circle-notch fa-spin' : 'fa-play'"></i>
+                <button v-if="task.runnable" class="btn btn-sm" :disabled="state.busy['task-' + task.key]"
+                        @click="triggerTask(task.key)">
+                  <i class="fas" :class="state.busy['task-' + task.key] ? 'fa-circle-notch fa-spin' : 'fa-play'"></i>
                 </button>
+                <span v-else class="btn-icon pointer-events-none opacity-40" :title="task.hint">
+                  <i class="fas fa-clock"></i>
+                </span>
               </div>
+              <p v-if="state.stats && state.stats.pending_analysis_articles" class="text-[11px] text-yellow-300">
+                <i class="fas fa-hourglass-half mr-1"></i>
+                {{ state.stats.pending_analysis_articles }} article(s) awaiting analysis
+              </p>
             </div>
           </div>
 

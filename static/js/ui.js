@@ -10,6 +10,23 @@ const { computed, ref } = Vue;
 
 export const SEVERITIES = ["critical", "high", "medium", "low"];
 
+/**
+ * Background jobs reported by GET /api/tasks.
+ * runnable=false means the trigger endpoint does not accept it: the recovery
+ * loop is scheduled on its own (every 30 minutes), it is not manually callable.
+ */
+export const BACKGROUND_TASKS = [
+  { key: "realtime", label: "Real-time monitoring", icon: "fa-satellite-dish", runnable: true },
+  { key: "daily_summary", label: "Daily summary", icon: "fa-file-lines", runnable: true },
+  {
+    key: "reanalysis",
+    label: "Failed-analysis recovery",
+    icon: "fa-rotate",
+    runnable: false,
+    hint: "Re-queues articles whose AI analysis failed. Runs every 30 minutes.",
+  },
+];
+
 export const SEVERITY = {
   critical: {
     label: "Critical",

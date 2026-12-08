@@ -93,6 +93,14 @@ class StatisticsResponse(BaseModel):
         default_factory=dict,
         description="Stored alert count per severity, for the dashboard distribution"
     )
+    pending_analysis_articles: int = Field(
+        default=0,
+        description="Articles with no AI analysis yet, waiting for the retry loop"
+    )
+    stalled_analysis_articles: int = Field(
+        default=0,
+        description="Articles that exhausted the analysis retries (need manual re-analysis)"
+    )
 
 
 class CacheStatsResponse(BaseModel):

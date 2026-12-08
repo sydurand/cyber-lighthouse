@@ -11,7 +11,7 @@ import {
   loadApiKeys, createApiKey, updateApiKey, deleteApiKey, copyText,
   loadSystemPanel, triggerTask, saveProfile, changePassword, pwdForm, loadStats,
 } from "../store.js";
-import { timeAgo, formatUptime, formatDateTime, EmptyState } from "../ui.js";
+import { timeAgo, formatUptime, formatDateTime, EmptyState, BACKGROUND_TASKS } from "../ui.js";
 
 const { computed, onMounted } = Vue;
 
@@ -375,14 +375,17 @@ export const AdminSystem = {
   name: "AdminSystem",
   components: { Panel, EmptyState },
   setup() {
-    onMounted(() => { if (!state.system) loadSystemPanel(); });
+    onMounted(() => {
+      if (!state.system) loadSystemPanel();
+      if (!state.stats) loadStats(); // pending/stalled analysis counters
+    });
     const tasks = computed(() => state.tasks || {});
     const tone = (result) => ({
       running: "border-cyan-500/40 bg-cyan-500/10 text-cyan-300",
       success: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
       error: "border-red-500/40 bg-red-500/10 text-red-300",
     }[result] || "border-slate-700 bg-slate-800 text-slate-400");
-    return { state, tasks, tone, loadSystemPanel, triggerTask, timeAgo, formatUptime };
+    return { state, tasks, tone, BACKGROUND_TASKS, loadSystemPanel, triggerTask, timeAgo, formatUptime };
   },
   template: `
     <div class="space-y-3">
@@ -395,34 +398,52 @@ export const AdminSystem = {
         </template>
 
         <div v-if="!state.tasks" class="text-xs text-slate-500">Loading scheduler…</div>
-        <div v-else class="grid gap-3 md:grid-cols-2">
-          <div v-for="row in [['realtime', 'Real-time monitoring', 'fa-satellite-dish'],
-                              ['daily_summary', 'Daily summary', 'fa-file-lines']]"
-               :key="row[0]" class="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
+        <div v-else class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+          <div v-for="task in BACKGROUND_TASKS" :key="task.key"
+               class="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
             <div class="flex items-center justify-between gap-2">
               <p class="flex items-center gap-2 text-sm text-slate-200">
-                <i class="fas text-xs text-amber-400" :class="row[2]"></i>{{ row[1] }}
+                <i class="fas text-xs text-amber-400" :class="task.icon"></i>{{ task.label }}
               </p>
-              <span class="badge" :class="tone((tasks[row[0]] || {}).last_result)">
-                {{ (tasks[row[0]] || {}).last_result || 'waiting' }}
+              <span class="badge" :class="tone((tasks[task.key] || {}).last_result)">
+                {{ (tasks[task.key] || {}).last_result || 'waiting' }}
               </span>
             </div>
             <dl class="mt-2 space-y-1 text-[11px] text-slate-500">
               <div class="flex justify-between"><dt>Last run</dt>
-                <dd class="text-slate-300">{{ timeAgo((tasks[row[0]] || {}).last_run) }}</dd></div>
-              <div v-if="(tasks[row[0]] || {}).next_run" class="flex justify-between"><dt>Next run</dt>
-                <dd class="text-slate-300">{{ timeAgo(tasks[row[0]].next_run) }}</dd></div>
-              <div v-if="(tasks[row[0]] || {}).article_count" class="flex justify-between"><dt>Articles</dt>
-                <dd class="text-slate-300">{{ tasks[row[0]].article_count }}</dd></div>
-              <div v-if="(tasks[row[0]] || {}).error" class="flex justify-between"><dt>Error</dt>
-                <dd class="text-red-300">{{ tasks[row[0]].error }}</dd></div>
+                <dd class="text-slate-300">{{ timeAgo((tasks[task.key] || {}).last_run) }}</dd></div>
+              <div v-if="(tasks[task.key] || {}).next_run" class="flex justify-between"><dt>Next run</dt>
+                <dd class="text-slate-300">{{ timeAgo(tasks[task.key].next_run) }}</dd></div>
+              <div v-if="(tasks[task.key] || {}).article_count !== undefined" class="flex justify-between">
+                <dt>Handled</dt>
+                <dd class="text-slate-300">{{ tasks[task.key].article_count }}</dd>
+              </div>
+              <div v-if="(tasks[task.key] || {}).error" class="flex justify-between"><dt>Error</dt>
+                <dd class="break-all text-red-300">{{ tasks[task.key].error }}</dd></div>
             </dl>
-            <button class="btn btn-sm mt-2 w-full" :disabled="state.busy['task-' + row[0]]"
-                    @click="triggerTask(row[0])">
-              <i class="fas" :class="state.busy['task-' + row[0]] ? 'fa-circle-notch fa-spin' : 'fa-play'"></i>
+            <button v-if="task.runnable" class="btn btn-sm mt-2 w-full"
+                    :disabled="state.busy['task-' + task.key]" @click="triggerTask(task.key)">
+              <i class="fas" :class="state.busy['task-' + task.key] ? 'fa-circle-notch fa-spin' : 'fa-play'"></i>
               Run now
             </button>
+            <p v-else class="mt-2 text-[11px] text-slate-600">{{ task.hint }}</p>
           </div>
+        </div>
+
+        <!-- What the recovery loop could not fix -->
+        <div v-if="state.stats && (state.stats.pending_analysis_articles || state.stats.stalled_analysis_articles)"
+             class="mt-3 rounded-lg border border-yellow-500/30 bg-yellow-500/10 p-3 text-xs text-yellow-200">
+          <p class="font-semibold">
+            <i class="fas fa-hourglass-half mr-1"></i>
+            {{ state.stats.pending_analysis_articles }} article(s) without an analysis
+            <span v-if="state.stats.stalled_analysis_articles">
+              · {{ state.stats.stalled_analysis_articles }} exhausted their retries
+            </span>
+          </p>
+          <p class="mt-1 text-yellow-200/70">
+            Open the alert and use “Re-analyze” to force one now; otherwise the recovery
+            loop picks them up on its next cycle.
+          </p>
         </div>
       </Panel>
 

@@ -446,6 +446,35 @@ class TestArticleQueries:
         assert all(r["tags"] for r in rows)
         assert {"id", "date", "tags"} <= set(rows[0])
 
+    def test_totals_count_pending_and_stalled_analyses(self, db):
+        """The recovery loop needs to be observable: waiting vs out of retries."""
+        from database import AnalysisRetryPolicy
+        base = db.get_article_totals(today="2026-11-01", week_start="2026-11-08")
+        assert base["pending_analysis_articles"] == 0
+        assert base["stalled_analysis_articles"] == 0
+
+        db.add_article("S0", "Waiting article", "body " * 20, "https://q.test/pending", "2026-11-13")
+        counts = db.get_article_totals()
+        assert counts["pending_analysis_articles"] == 1
+        assert counts["stalled_analysis_articles"] == 0
+
+        # A row that exhausted the retries is reported separately
+        with sqlite3.connect(db.db_file) as conn:
+            conn.execute("UPDATE articles SET analysis_retry_count = ? WHERE link = ?",
+                         (AnalysisRetryPolicy.MAX_RETRIES, "https://q.test/pending"))
+            conn.commit()
+        counts = db.get_article_totals()
+        assert counts["pending_analysis_articles"] == 1
+        assert counts["stalled_analysis_articles"] == 1
+
+    def test_placeholder_analysis_counts_as_pending(self, db):
+        """Legacy fabricated summaries must show up in the backlog, not hide."""
+        with sqlite3.connect(db.db_file) as conn:
+            conn.execute("UPDATE articles SET analysis = ? WHERE id = (SELECT MIN(id) FROM articles)",
+                         ("[Pending analysis - 3492 chars of content available]",))
+            conn.commit()
+        assert db.get_article_totals()["pending_analysis_articles"] == 1
+
 
 class TestAnalysisRetryPolicy:
     """A transient AI failure must not abandon an article forever."""

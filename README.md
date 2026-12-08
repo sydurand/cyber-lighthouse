@@ -217,6 +217,29 @@ entry point (`static/js/app.js`), which imports the rest.
 | `js/components/` | `shell` (rail, top bar), `auth`, `alerts`, `dashboard`, `reports`, `history`, `admin` |
 | `css/style.css` | design tokens and component classes (flat surfaces, one amber accent) |
 
+### Background tasks
+
+`server.py` starts a scheduler (`task_scheduler.py`) with three daemon loops,
+all reported by `GET /api/tasks` and visible in the dashboard (*Dashboard* and
+*Administration → System & tasks*):
+
+| Loop | Cadence | What it does |
+|---|---|---|
+| Real-time monitoring | every `REALTIME_INTERVAL` s (default 600) | polls RSS feeds, analyses and clusters new articles, sends Teams alerts |
+| Daily summary | at `DAILY_SUMMARY_HOUR`:00 | synthesises the day's topics into a report |
+| Failed-analysis recovery | every 30 min (first run 30 s after boot) | `reprocess_failed_analyses()` re-queues articles whose AI analysis produced nothing |
+
+The recovery loop claims at most 10 articles per cycle, respects the provider
+rate limit, and never re-queues an article that already has an analysis. Retries
+follow a quadratic backoff capped at 12 hours, up to 60 attempts
+(`database.AnalysisRetryPolicy`): an article that failed during a transient AI
+outage is picked up again instead of staying unanalysed forever. `/api/stats`
+exposes `pending_analysis_articles` (waiting) and `stalled_analysis_articles`
+(attempts exhausted → needs a manual *Re-analyze*).
+
+Only the first two loops are manually triggerable from the UI; the recovery job
+is scheduled on its own.
+
 ## Database
 
 SQLite with three tables: `articles`, `topics`, `article_topics`. Embeddings stored as serialized NumPy arrays for semantic similarity matching.
