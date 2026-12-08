@@ -32,7 +32,7 @@ def get_version() -> str:
             match = re.search(r'version\s*=\s*"(\d+\.\d+\.\d+)"', content)
             if match:
                 return match.group(1)
-    return "0.9.0"
+    return "0.10.0"
 
 
 # ============================================================================
