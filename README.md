@@ -14,7 +14,7 @@ Real-time threat intelligence monitoring with semantic clustering, AI-driven ana
 - **AI analysis** — Gemini threat assessment (alert, impact, tags)
 - **Teams integration** — Real-time notifications for new topics
 - **Daily synthesis** — Executive reports with CISA correlation, archived to `reports/`
-- **Web dashboard** — FastAPI UI at `http://localhost:8000`, frontend fully self-hosted (Tailwind, Font Awesome, Vue, Chart.js, markdown-it vendored under `static/vendor/` — no CDN dependency, works offline/behind proxies)
+- **Web dashboard** — FastAPI UI at `http://localhost:8000`, frontend self-hosted (Font Awesome, Vue, Chart.js, markdown-it vendored under `static/vendor/`; Tailwind loaded from `cdn.tailwindcss.com`)
 - **Authentication** — Login-protected dashboard with `user`/`admin` roles, session cookies, admin-managed API keys
 
 ## Quick Start

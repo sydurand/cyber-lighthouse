@@ -1,4 +1,8 @@
-"""Frontend assets are self-hosted (no public CDN) and served correctly."""
+"""Frontend assets are self-hosted and served correctly.
+
+Tailwind is the one deliberate exception: it is loaded from cdn.tailwindcss.com.
+Everything else (Font Awesome, Vue, Chart.js, markdown-it) must stay vendored.
+"""
 import re
 from pathlib import Path
 
@@ -10,8 +14,10 @@ import server as server_module
 ROOT = Path(__file__).parent.parent
 INDEX = ROOT / "static" / "index.html"
 
+# Tailwind is intentionally NOT here: it comes from cdn.tailwindcss.com
+ALLOWED_EXTERNAL = {"https://cdn.tailwindcss.com"}
+
 REQUIRED_VENDOR = [
-    "static/vendor/tailwind.js",
     "static/vendor/fontawesome/css/all.min.css",
     "static/vendor/fontawesome/webfonts/fa-solid-900.woff2",
     "static/vendor/fontawesome/webfonts/fa-brands-400.woff2",
@@ -23,14 +29,18 @@ REQUIRED_VENDOR = [
 ]
 
 
-class TestNoCdnDependency:
-    def test_index_has_no_external_asset_urls(self):
+class TestSelfHostedAssets:
+    def test_index_only_loads_tailwind_externally(self):
         html = INDEX.read_text(encoding="utf-8")
-        external = re.findall(r'(?:src|href)="(https?://[^"]+)"', html)
-        assert external == [], (
-            "index.html must not reference external CDNs (offline/proxy safety): "
-            + ", ".join(external)
+        external = set(re.findall(r'(?:src|href)="(https?://[^"]+)"', html))
+        assert external - ALLOWED_EXTERNAL == set(), (
+            "index.html must vendor every asset except Tailwind "
+            "(offline/proxy safety): " + ", ".join(sorted(external - ALLOWED_EXTERNAL))
         )
+        assert "https://cdn.tailwindcss.com" in external
+
+    def test_tailwind_is_not_vendored(self):
+        assert not (ROOT / "static/vendor/tailwind.js").exists()
 
     def test_all_vendor_files_present_and_nonempty(self):
         for rel in REQUIRED_VENDOR:
@@ -64,4 +74,4 @@ class TestAssetsServed:
     def test_index_served(self, client):
         resp = client.get("/")
         assert resp.status_code == 200
-        assert "/static/vendor/tailwind.js" in resp.text
+        assert "https://cdn.tailwindcss.com" in resp.text
